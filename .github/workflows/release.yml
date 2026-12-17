@@ -46,6 +46,28 @@ jobs:
           test -f "dist/sieve_redact-${version}-py3-none-any.whl"
           echo "RELEASE_VERSION=${version}" >> "${GITHUB_ENV}"
 
+      - name: The installed wheel masks a notes folder
+        # the wheel is put into a separate folder (fresh venv) and the
+        # folder masking runs from that install, before anything is
+        # attached to a Release or published
+        run: |
+          python -m venv .wheel-smoke
+          .wheel-smoke/bin/python -m pip install --no-index dist/*.whl
+          mkdir -p smoke/notes/sub smoke/notes/.obsidian
+          printf '鈴木一郎です。連絡は 090-1234-5678 まで。\n' > smoke/notes/a.txt
+          printf '鈴木一郎さんへ。090-1234-5678 と 03-1234-5678。\n' > smoke/notes/b.txt
+          printf '鈴木一郎の電話は 03-1234-5678。\n' > smoke/notes/sub/c.md
+          printf '予定表。\n' > 'smoke/notes/sub/鈴木一郎の予定.md'
+          printf 'not a text file\n' > smoke/notes/img.png
+          printf 'hidden\n' > smoke/notes/.obsidian/x.md
+          .wheel-smoke/bin/sieve-redact smoke/notes -o smoke/clean \
+            --rule "鈴木一郎:same-value" --builtin phone-jp:same-value \
+            --receipt smoke/receipt.json
+          printf '[REDACTED]1です。連絡は [REDACTED]2 まで。\n' | cmp - smoke/clean/a.txt
+          printf '[REDACTED]1の電話は [REDACTED]3。\n' | cmp - smoke/clean/sub/c.md
+          test "$(python3 -c 'import json; d=json.load(open("smoke/receipt.json")); print(d["totals"]["redactions"])')" = "7"
+          ! grep -q "鈴木" smoke/receipt.json
+
       - name: Extract the CHANGELOG section for the release
         run: |
           python3 tools/extract_changelog.py "${RELEASE_VERSION}" > release_body.md

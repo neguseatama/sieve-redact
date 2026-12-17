@@ -10,22 +10,21 @@ Three pins ride with the 0.12.1 maintenance step:
     file, leaves the outputs as workflow artifacts, and creates no
     GitHub Release.  The workflow file is not part of the sdist, so
     these tests skip there.
-  - RD-T27 pins the 0.12.0 behavior on the 0.12.1 tree: the product
-    source differs from 0.12.0 only in the version string (a sha256
-    over the source with the version line masked), and a fixed run
-    reproduces the 0.12.0 receipt, output bytes and exit codes.
+  - RD-T27 pins the 0.12.0 behavior on the 0.12.1 tree: a fixed run
+    reproduces the 0.12.0 receipt, output bytes and exit codes.  The
+    masked-source pin of the maintenance step retired with 0.13.0,
+    whose feature consciously changes ``sieve_redact.py``; the
+    single-file receipt, output and exit-code pins stay.
   - RD-T28 pins the version surface: the newest CHANGELOG section
     carries the current version, follows the short-section shape
     (three to five items), and the release body extracts from it.
 
-The masked-source and receipt pins are version-scoped like the v0.9.0
-output pins: a later step that consciously changes the surface updates
-them in the same step.
+The receipt pins are version-scoped like the v0.9.0 output pins: a
+later step that consciously changes the surface updates them in the
+same step.
 """
 
-import hashlib
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -133,11 +132,8 @@ class RD_T26_ReleaseTrialPath(unittest.TestCase):
 # RD-T27: the 0.12.0 invariance on the 0.12.1 tree
 # ---------------------------------------------------------------------------
 
-# measured on the 0.12.0 tree (main at the 0.12.0 merge): the sha256 of
-# sieve_redact.py with the VERSION line masked, the receipt and the
-# output bytes of the fixed run below, and the refusal exit codes.
-MASKED_SOURCE_SHA256 = (
-    "c912efa2dc495750da885e6bf5f378507663daaf40af1efe175cd25f9e2e12a6")
+# measured on the 0.12.0 tree (main at the 0.12.0 merge): the receipt and
+# the output bytes of the fixed run below, and the refusal exit codes.
 FIXTURE_BYTES = b"TEL 090-1234-5678 secret note\n"
 OUTPUT_0_12_0 = b"TEL  secret note\n"
 RECEIPT_0_12_0 = {
@@ -172,16 +168,6 @@ def _run_cli(*args):
 
 class RD_T27_Invariance(unittest.TestCase):
     """Receipt, output, exit codes and wording stay at 0.12.0."""
-
-    def test_the_product_source_differs_from_0_12_0_only_in_the_version(self):
-        src = (ROOT / "sieve_redact.py").read_text(encoding="utf-8")
-        masked, count = re.subn(r'(?m)^VERSION = "[0-9.]+"$',
-                                'VERSION = "<masked>"', src)
-        self.assertEqual(count, 1)
-        self.assertEqual(
-            hashlib.sha256(masked.encode("utf-8")).hexdigest(),
-            MASKED_SOURCE_SHA256,
-            "sieve_redact.py changed beyond the version string")
 
     def test_receipt_output_and_exit_codes_match_0_12_0(self):
         with tempfile.TemporaryDirectory() as tmp:
