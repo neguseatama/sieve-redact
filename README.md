@@ -1,4 +1,4 @@
-# Sieve Redact v0.12.1
+# Sieve Redact v0.13.0
 
 A command-line tool that removes sensitive information from documents —
 **deterministically**, while preserving **byte-for-byte integrity** of
@@ -58,6 +58,44 @@ Redact removes it with a receipt that proves nothing else changed.
 
 ## 🔥 Features
 
+### Folder-wide masking
+
+A notes folder is anonymized in one run: point the input at a folder and
+every file whose extension matches `--ext` (default `.md,.txt`) is masked
+with the same rules, in a deterministic relative-path order. The symbol
+counter and the `same-value` table span the whole folder — the same person
+name, the same phone number gets the same symbol in every file, which is
+what a consistent anonymization of a shared folder needs. Hidden folders
+(folder names starting with `.`) and symlinks are left unprocessed, and
+the folder receipt reports each file by order number and path hash — no
+paths and no body text ever leave the machine in it.
+
+    python sieve_redact.py notes/ -o clean/ \
+      --rule "鈴木一郎:same-value" \
+      --builtin phone-jp:same-value \
+      --receipt receipt.json
+
+The output folder must not exist yet and must not overlap the input
+folder. Nothing is written unless every file decodes and verifies: one
+undecodable file (exit 1) or a `--strict` integrity failure (exit 3)
+leaves the output folder uncreated.
+
+Example folder receipt (stdout):
+
+    Sieve Redact v0.13.0 — レシート (フォルダ)
+    totals: files=4 redactions=7 skipped_files=1 skipped_hidden_dirs=1 name_matches=1
+      #1 path_sha256=18b7cb099a9e... in=55B out=52B redactions=2 integrity=verified appearance=none
+      #2 path_sha256=ffa0da5d885f... in=58B out=54B redactions=3 integrity=verified appearance=none
+      #3 path_sha256=35246d616d91... in=41B out=39B redactions=2 integrity=verified appearance=none
+      #4 path_sha256=41e2729b3e16... in=13B out=13B redactions=0 integrity=verified appearance=none
+    symbols: [REDACTED]1 x3 (files 3), [REDACTED]2 x2 (files 2), [REDACTED]3 x2 (files 2)
+    他バイト完全性: 検証済み 4/4
+    出力内パターン残留: none
+
+`name_matches` counts the relative paths that still carry a rule match
+(the names are never changed, so the count is the observation that they
+remain); matched paths themselves are not written anywhere.
+
 ### Eight redaction modes
 
 | MODE | Operation | Content |
@@ -87,18 +125,27 @@ Redact removes it with a receipt that proves nothing else changed.
 view: full-width ASCII forms (`１２３`, `ＡＢＣ`, `－`, `＠`) and dash
 variants (U+2010–2015, U+2212) are folded to their ASCII counterparts
 before matching, while masking still applies to the original bytes
-(receipts record `normalized: true` on such spans). `phone-jp` and
+(receipts record `normalized: true` on such spans); other compatibility
+forms (e.g. U+3000 spaces) stay exact. `phone-jp` and
 `postal-jp` additionally fold the long-vowel marks U+30FC (`ー`) and
 U+FF70 (`ｰ`) to `-` when they sit between digits — so `090ー1234ー5678`
 and `100ー0001` are observed like their hyphenated spellings — while
 katakana long vowels (`コーヒー`) and `email` matching stay exact.
+Beyond the fixed short numbers and the hyphenated shapes, `phone-jp`
+does not observe hyphen-less spellings or unusual digit groupings —
+match such spellings explicitly with `--rule`.
 The v0.11.0 number matchers (`mynumber` / `corporate-jp` / `card`) and
 the `alias` MODE use the same 1:1 view, so full-width spellings of the
 numbers are observed with `normalized: true`; the runs themselves are
 exact-length ("ちょうど") — a 12-digit run never matches inside a
 13-digit run. For the separated card spellings the chain is judged
 form-by-form with the Luhn gate, and every group start is tried, so a
-valid number is not missed inside a longer same-separator run.
+valid number is not missed inside a longer same-separator run; card
+spellings whose groups do not share one separator (e.g.
+`4111 1111-1111-1111`), two-character separators, glued digits and the
+8+8 / 7+9 groupings do not reach the `card` matcher, and kanji glyph
+variants (同形異字, e.g. 髙/高) are not folded anywhere — alias matching
+is 1:1-table exact on kanji.
 `chars` and plain literal rules stay exact.
 
 ### Image masking (`--region`)
@@ -128,7 +175,8 @@ and report pixel integrity outside every region as
 metadata (EXIF etc.) is always dropped on save — a privacy-friendly
 default by design. Output bytes are deterministic across platforms and
 pinned in CI (with Pillow 12.3.0; future Pillow updates may change
-encoded bytes, never pixels).
+encoded bytes, never pixels). Grayscale/CMYK images and other formats
+(GIF/WebP etc.) are out of scope.
 
 ### Word-unit and case-insensitive matching (`+` / `~` prefixes)
 
@@ -152,7 +200,9 @@ matches both case variants of the listed ASCII letters.
   A zero-dependency schema gate validates the catalog strictly and
   rejects (rc2, with JSON Pointer error paths): duplicate JSON keys,
   `NaN`/`Infinity`, unknown keys, wrong types (including `true` as an
-  integer) and files over 1 MiB. Nothing is guessed or coerced.
+  integer) and files over 1 MiB. Nothing is guessed or coerced, and
+  catalog keys outside contract v1 are refused, not ignored — future
+  Lens versions extend the contract explicitly.
 
 ---
 
@@ -226,13 +276,13 @@ in ascending order of position.
 
     python -m unittest discover -s tests -v
 
-381 tests (eight modes, built-in matchers including the separated card
-spellings, word-unit matching, case-insensitive matching, the
-normalization view, input encodings, image masking with JPEG input,
-config files, Lens integration with the schema gate, the Schema
-Contract v1 conformance corpus replica (JSON layer), CLI boundaries,
-the sdist contents with a fresh-venv test run, the public-text watch).
-No additional dependencies.
+423 tests (folder-wide masking, eight modes, built-in matchers including
+the separated card spellings, word-unit matching, case-insensitive
+matching, the normalization view, input encodings, image masking with
+JPEG input, config files, Lens integration with the schema gate, the
+Schema Contract v1 conformance corpus replica (JSON layer), CLI
+boundaries, the sdist contents with a fresh-venv test run, the
+public-text watch). No additional dependencies.
 
 `tests/corpus/schema_contract_v1.json` is a sha256-pinned replica of
 the Sieve Schema Contract v1 conformance corpus (44 accept/reject
@@ -252,33 +302,9 @@ precedent).
    case-insensitive folding (`~`); no wildcards, classes or quantifiers
 2. **No automatic sensitive-data detection** — the user specifies what is
    sensitive (by design)
-3. **Text and images** — PDF and Office formats are not supported;
-   image masking accepts PNG (8-bit RGB/RGBA) and RGB JPEG input and
-   always writes PNG output; grayscale/CMYK images, other formats
-   (GIF/WebP etc.) and PDF masking are out of scope (observation is
-   Sieve Lens's domain)
-4. **Normalization is 1:1 and targeted** — the built-in matchers fold
-   U+FF01..FF5E and the dash variants U+2010..2015 / U+2212 (and, for
-   `postal-jp` / `phone-jp` only, the long-vowel marks U+30FC / U+FF70
-   between digits); other compatibility forms (e.g. U+3000 spaces) stay
-   exact
-5. **phone-jp shape limits remain** — numbers without hyphens other than
-   the fixed short set (`104`/`106`/`110`/`117`/`118`/`119`/`171`) and
-   unusual digit groupings are out of scope — match them explicitly
-   with `--rule`
-6. **--from-lens rejects unknown keys** — catalog keys outside contract
-   v1 (`lens`/`version`/`observations`, per-item
-   `kind`/`codepoint`/`count`/`positions`/`twin`) are refused, not
-   ignored; future Lens versions must extend the contract explicitly
-7. **Number matchers take digit runs and uniform separators** — card
-   spellings whose groups do not share one separator (e.g.
-   `4111 1111-1111-1111`), two-character separators, glued digits
-   (`44111 1111 …`), and the 8+8 / 7+9 groupings do not reach the
-   `card` matcher; match such spellings explicitly with `--rule` or
-   `--rule VALUE:alias` (whose normalization view still folds the dash
-   variants of the given value). Kanji glyph variants (同形異字,
-   e.g. 髙/高) are not folded anywhere — alias matching is 1:1-table
-   exact on kanji
+3. **Text and images** — PDF and Office formats are not supported; image
+   masking accepts PNG (8-bit RGB/RGBA) and RGB JPEG input and always
+   writes PNG output
 
 ---
 

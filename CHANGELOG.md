@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.13.0] - 2026-12-17
+
+### Added
+- Folder input masks a whole notes folder in one run: every regular
+  file whose extension matches the new `--ext` option (comma-separated,
+  case-insensitive, default `.md,.txt`) is masked in relative-path code
+  point order, while hidden folders and symlinks are left unprocessed.
+- The symbol counter and the `same-value` duplicate table are one for
+  the whole folder, so the same name or number gets the same symbol in
+  every file.
+- The folder receipt carries no paths and no body text: `files` lists
+  `index`, `path_sha256` and the per-file redaction facts, `totals`
+  reports `skipped_files`, `skipped_hidden_dirs` and `name_matches`,
+  and `symbols` aggregates each `symbol` with its `occurrences` and
+  `files` count.
+- Nothing is written unless every file decodes and verifies: one
+  undecodable file or a `--strict` integrity failure leaves the output
+  folder uncreated, and single-file usage stays byte-identical.
+
 ## [0.12.1] - 2026-11-25
 
 ### Added
