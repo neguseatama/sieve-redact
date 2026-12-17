@@ -22,6 +22,11 @@ v0.12: same-value MODE (第 8 MODE・--rule と --builtin の両方 —
       検出 (4 桁ずつ同じ区切り・13..19 桁・Luhn・Amex の 4-6-5 と
       4-6-4 を含む)、--from-encoding (入力の文字コードを指定して
       厳密にデコードする・自動判定なし・出力は常に UTF-8)
+v0.13: フォルダ全体の一括マスキング (入力がフォルダのときだけ —
+      対象は --ext に合う通常ファイル・処理順は相対パスの
+      コードポイント昇順・連番と same-value の表はフォルダ全体で
+      1 つ・全ファイルの処理と検証の後に書き込む・受領書には
+      本文もパスも載せず順序の番号とハッシュで示す)
 
 コア不変条件:
   - 依存は stdlib のみ / 決定的 / オフライン / テレメトリなし
@@ -49,7 +54,7 @@ import warnings
 from pathlib import Path
 from collections import namedtuple
 
-VERSION = "0.12.1"
+VERSION = "0.13.0"
 
 # 画像モードで読み込む画像の画素数上限 (v0.9.1・A-1)。
 # ヘッダから取得した寸法で重い処理 (画素のループ・整合検査) の前に拒否する。
@@ -265,6 +270,8 @@ MODES = ("delete", "mosaic", "label", "noise", "decor", "replace",
 DEFAULT_LABEL_PREFIX = "[REDACTED]"
 DEFAULT_DECOR = "..."
 NOISE_SAME_CLASS = "same-class"
+# フォルダ処理の既定の拡張子 (--ext・v0.13.0)。大小同一で比較する。
+DEFAULT_EXT_LIST = ".md,.txt"
 
 # v0.11.0: 検査桁つき組込 3 種の「ちょうど」桁幅 (極大 digit run の長さ)。
 # mynumber = 12 (本体 11 + 検査 1) / corporate-jp = 13 (検査 1 + 基礎 12) /
@@ -1249,6 +1256,34 @@ def _same_value_key(text, start, length, rule, norm_text, digit_text):
     return (("builtin", rule.name), norm_text[start:start + length])
 
 
+class _RedactState:
+    """label / alias / same-value の通しカウンタと same-value の表。
+
+    単一ファイルでは apply_redactions が毎回新しい状態を作る。
+    フォルダ処理 (v0.13.0) では同じ状態を全ファイルで共有する —
+    連番がファイルをまたいで進み、同じ値はどのファイルでも同じ
+    記号になる。symbols_used (この 1 回の出現数) と symbol_numbers
+    (記号ごとの番号) はフォルダの受領書の統計のための記録で、
+    出力には関わらない。
+    """
+
+    __slots__ = ("label_counter", "same_seen", "symbols_used",
+                 "symbol_numbers")
+
+    def __init__(self):
+        self.label_counter = 0
+        self.same_seen = {}      # (種類, 正規化した値) -> 記号
+        self.symbols_used = {}   # 記号 -> この 1 回の出現数
+        self.symbol_numbers = {}  # 記号 -> 初出時の連番
+
+
+def _record_symbol(state, symbol, ordinal):
+    """記号の使用 1 件を記録する (フォルダの受領書の統計用)。"""
+    if symbol not in state.symbol_numbers:
+        state.symbol_numbers[symbol] = ordinal
+    state.symbols_used[symbol] = state.symbols_used.get(symbol, 0) + 1
+
+
 def apply_redactions(text, rules):
     """重複解決と全様式の適用 (全 matcher ソースを通算)。
 
@@ -1263,6 +1298,16 @@ def apply_redactions(text, rules):
       - postal-jp / phone-jp は長音記号畳み込み済みの第 2 ビューで、
         email は標準ビューで照合し、マスクは元テキストの区間に適用する
         (レシートの位置も元テキスト基準)
+    """
+    return _apply_redactions(text, rules, _RedactState())
+
+
+def _apply_redactions(text, rules, state):
+    """apply_redactions の本体 (状態を引数で受ける内部関数)。
+
+    state は呼び出し側が用意する _RedactState — フォルダ処理では
+    全ファイルで 1 つの状態を共有し、連番と same-value の表が
+    フォルダ全体で 1 つになる (v0.13.0)。
     """
     norm_text = normalize_text(text)
     digit_text = None  # postal-jp / phone-jp のルールがあれば遅延計算
@@ -1302,8 +1347,7 @@ def apply_redactions(text, rules):
 
     out_parts = []
     redactions = []
-    label_counter = 0
-    same_seen = {}  # same-value MODE: (種類, 値) -> 記号
+    same_seen = state.same_seen
     pos = 0
     for start, length, rule in confirmed:
         out_parts.append(text[pos:start])
@@ -1316,8 +1360,9 @@ def apply_redactions(text, rules):
             repl = "█" * length  # 1 文字ごとに埋め (文字数保存)
         elif rule.mode in ("label", "alias"):
             # 連番 = 位置昇順の適用順・1 起 (label と alias で通し)。
-            label_counter += 1
-            repl = f"{rule.arg}{label_counter}"
+            state.label_counter += 1
+            repl = f"{rule.arg}{state.label_counter}"
+            _record_symbol(state, repl, state.label_counter)
         elif rule.mode == "same-value":
             # 同じ値には同じ記号 — 初出のときだけカウンタを進め、
             # 以降は同じ記号を再用する (番号を消費しない)。
@@ -1325,10 +1370,14 @@ def apply_redactions(text, rules):
                                   norm_text, digit_text)
             symbol = same_seen.get(key)
             if symbol is None:
-                label_counter += 1
-                symbol = f"{rule.arg}{label_counter}"
+                state.label_counter += 1
+                symbol = f"{rule.arg}{state.label_counter}"
                 same_seen[key] = symbol
+                ordinal = state.label_counter
+            else:
+                ordinal = state.symbol_numbers[symbol]
             repl = symbol
+            _record_symbol(state, symbol, ordinal)
         elif rule.mode == "decor":
             repl = f"{rule.arg}{seg}{rule.arg}"
         elif rule.mode == "replace":
@@ -1476,6 +1525,365 @@ def human_receipt(lang, input_byte_len, out_bytes, redactions,
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------- フォルダ処理
+# 入力がフォルダのときだけ使う経路 (v0.13.0)。単一ファイルの経路と
+# 出力・受領書・終了符号は独立 — 単一ファイルの使い方は 1 バイトも
+# 変わらない。フォルダの受領書には機密の本文もパスも載せない
+# (順序の番号・件数・相対パスの SHA-256 のみ)。
+
+def parse_ext_list(spec):
+    """--ext の LIST を解析する (カンマ区切り・大小同一)。
+
+    各項目は前後の空白を除き、先頭の '.' がなくても付け足す。
+    空の項目と '.' だけの項目は使い方の誤り (rc2)。
+    戻り値: 小文字の拡張子の set (先頭に '.' つき)。
+    """
+    exts = set()
+    for token in spec.split(","):
+        t = token.strip()
+        if not t or t == ".":
+            raise UsageError(
+                f"--ext はカンマ区切りの拡張子の並びです (空の項目は"
+                f"使用できません): {spec!r}")
+        if not t.startswith("."):
+            t = "." + t
+        exts.add(t.lower())
+    return exts
+
+
+def collect_folder_files(input_dir, exts):
+    """フォルダ処理の対象を収集する。
+
+    対象: input_dir の下の通常ファイルで、拡張子 (小文字で比較) が
+    exts に属するもの。名前が '.' で始まるフォルダの中は処理しない。
+    シンボリックリンクはたどらない (リンク自体も対象にしない)。
+    戻り値: (targets, skipped_files, skipped_hidden_dirs)
+      targets — (相対パス (/ 区切り), 絶対パス) のリスト。相対パスの
+        コードポイント昇順で整列済み (実際のつづりの一覧から数える)。
+      skipped_files — 拡張子が合わず処理しなかった通常ファイルの数
+        (隠しフォルダの中は数えない)。
+      skipped_hidden_dirs — 処理しなかった隠しフォルダの数 (入力の
+        直下のものだけ。入れ子の中のものは数えない)。
+    """
+    targets = []
+    skipped_files = 0
+    skipped_hidden_dirs = 0
+    stack = [(str(input_dir), "")]
+    while stack:
+        base, prefix = stack.pop()
+        with os.scandir(base) as entries:
+            listing = list(entries)
+        for entry in listing:
+            name = entry.name
+            rel = prefix + "/" + name if prefix else name
+            if entry.is_dir(follow_symlinks=False):
+                if name.startswith("."):
+                    # 隠しフォルダの中は処理しない。件数は入力の直下の
+                    # ものだけを数える (入れ子の中のものは数えない)。
+                    if not prefix:
+                        skipped_hidden_dirs += 1
+                else:
+                    stack.append((entry.path, rel))
+                continue
+            if entry.is_file(follow_symlinks=False):
+                ext = os.path.splitext(name)[1].lower()
+                if ext in exts:
+                    targets.append((rel, entry.path))
+                else:
+                    skipped_files += 1
+            # シンボリックリンクやその他の特殊ファイルは対象外
+    targets.sort(key=lambda item: item[0])
+    return targets, skipped_files, skipped_hidden_dirs
+
+
+def _path_matches_any_rule(rel, rules):
+    """相対パスの文字列が、指定した規則のどれかに 1 つでも一致するか。
+
+    照合は規則の matcher そのもの (語単位の '+' は境界判定まで)。
+    様式 (MODE) は関係しない — 一致の有無だけを観測する。
+    """
+    for rule in rules:
+        for start, length in enumerate_matches(rel, rule):
+            if rule.word_unit and not word_unit_ok(rel, start, length):
+                continue
+            return True
+    return False
+
+
+def build_folder_receipt(file_records, totals, symbols):
+    """フォルダ処理の Machine Receipt (JSON)。
+
+    機密の本文もパスも載せない (順序の番号・件数・ハッシュのみ)。
+    symbols は label / alias / same-value を使ったときだけ鍵ごと
+    現れる (それ以外の様式では鍵を作らない)。
+    """
+    receipt = {"files": file_records, "totals": totals}
+    if symbols is not None:
+        receipt["symbols"] = symbols
+    return receipt
+
+
+def human_folder_receipt(lang, file_records, totals, symbols):
+    """フォルダ処理の Human Receipt (標準出力)。番号と件数だけ。"""
+    if lang == "en":
+        lines = [
+            f"Sieve Redact v{VERSION} — receipt (folder)",
+            ("totals: files={files} redactions={redactions}"
+             " skipped_files={skipped_files}"
+             " skipped_hidden_dirs={skipped_hidden_dirs}"
+             " name_matches={name_matches}").format(**totals),
+        ]
+        verified = sum(1 for r in file_records
+                       if r["byte_integrity_verified"])
+        integ = ("byte integrity: verified" if verified == len(file_records)
+                 else "byte integrity: FAILED")
+        appear = ("pattern appearance in output: none"
+                  if all(r["pattern_appearance_in_output"] == "none"
+                         for r in file_records)
+                  else "pattern appearance in output: found")
+    else:
+        lines = [
+            f"Sieve Redact v{VERSION} — レシート (フォルダ)",
+            ("totals: files={files} redactions={redactions}"
+             " skipped_files={skipped_files}"
+             " skipped_hidden_dirs={skipped_hidden_dirs}"
+             " name_matches={name_matches}").format(**totals),
+        ]
+        verified = sum(1 for r in file_records
+                       if r["byte_integrity_verified"])
+        integ = ("他バイト完全性: 検証済み" if verified == len(file_records)
+                 else "他バイト完全性: 検証失敗")
+        appear = ("出力内パターン残留: none"
+                  if all(r["pattern_appearance_in_output"] == "none"
+                         for r in file_records)
+                  else "出力内パターン残留: found")
+    for r in file_records:
+        lines.append(
+            f"  #{r['index']} path_sha256={r['path_sha256'][:12]}..."
+            f" in={r['input_bytes']}B out={r['output_bytes']}B"
+            f" redactions={r['total_redactions']}"
+            f" integrity={'verified' if r['byte_integrity_verified'] else 'FAILED'}"
+            f" appearance={r['pattern_appearance_in_output']}")
+    if symbols is not None:
+        parts = [f"{s['symbol']} x{s['occurrences']} (files {s['files']})"
+                 for s in symbols]
+        lines.append("symbols: " + (", ".join(parts) if parts else "(none)"))
+    lines.append(f"{integ} {verified}/{len(file_records)}")
+    lines.append(appear)
+    return "\n".join(lines)
+
+
+def _build_rules(config_matchers, cli_matchers):
+    """config → CLI の左から右の順でルールを構築する (単一・フォルダ共通)。
+
+    --from-lens はそのフラグ位置で初出順・重複排除の chars ルールに展開
+    (twin あり → replace / なし → delete)。--from-lens の読み込み失敗は
+    rc1・書式不正は rc2 (単一ファイルの経路と同じ)。
+    """
+    rules = []
+    index = 1
+    try:
+        for kind, spec in config_matchers:
+            if kind == "builtin":
+                rules.append(parse_builtin(spec, index))
+            else:
+                rules.append(parse_rule(spec, index))
+            index += 1
+        for kind, spec in (cli_matchers or []):
+            if kind == "fromlens":
+                try:
+                    entries = load_lens_codepoints(spec)
+                except OSError as exc:
+                    print(f"sieve-redact: error: --from-lens を読めません: {exc}",
+                          file=sys.stderr)
+                    raise SystemExit(1)
+                for canon, twin in entries:  # 初出順・重複排除
+                    if twin is None:
+                        rules.append(
+                            parse_builtin(f"chars:{canon}:delete", index))
+                    else:
+                        twin_ch = chr(int(twin[2:], 16))
+                        rules.append(
+                            parse_builtin(
+                                f"chars:{canon}:replace:{twin_ch}", index))
+                    index += 1
+            else:
+                if kind == "builtin":
+                    rules.append(parse_builtin(spec, index))
+                else:
+                    rules.append(parse_rule(spec, index))
+                index += 1
+    except UsageError as exc:
+        print(f"sieve-redact: error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    return rules
+
+
+def main_folder(args, config_matchers):
+    """フォルダ入力の処理 (v0.13.0)。戻り値は終了コード。
+
+    全ファイルをメモリ上で処理・検証してから書き込む (全体で 1 回の
+    確定)。どれか 1 つでも読めない・デコードできないときは何も書かず
+    終了コード 1、--strict で 1 つでも他バイト完全性が失敗したら
+    何も書かず終了コード 3。
+    """
+    if args.region:
+        print("sieve-redact: error: --region はフォルダ入力と"
+              "併用できません", file=sys.stderr)
+        return 2
+    # --from-encoding: 単一ファイルと同じ解決 (未知の名前は rc2)。
+    if args.from_encoding:
+        try:
+            codec = codecs.lookup(args.from_encoding)
+        except LookupError:
+            print("sieve-redact: error: --from-encoding の文字コードとして"
+                  f"解釈できる名前ではありません: {args.from_encoding!r}",
+                  file=sys.stderr)
+            return 2
+        enc = codec.name
+        enc_label = enc
+    else:
+        enc = "utf-8"
+        enc_label = "UTF-8"
+
+    rules = _build_rules(config_matchers, args.matchers)
+
+    try:
+        exts = parse_ext_list(args.ext)
+    except UsageError as exc:
+        print(f"sieve-redact: error: {exc}", file=sys.stderr)
+        return 2
+
+    out_dir = args.output
+    if os.path.exists(out_dir):
+        print("sieve-redact: error: 出力先フォルダが既に存在します: "
+              f"{out_dir!r}", file=sys.stderr)
+        return 2
+    real_in = os.path.normcase(os.path.realpath(args.input))
+    real_out = os.path.normcase(os.path.realpath(out_dir))
+    in_prefix = real_in.rstrip(os.sep) + os.sep
+    out_prefix = real_out.rstrip(os.sep) + os.sep
+    if (real_out == real_in or real_out.startswith(in_prefix)
+            or real_in.startswith(out_prefix)):
+        print("sieve-redact: error: 出力先フォルダが入力フォルダと"
+              f"重なります (同一・内部・親は禁止): {out_dir!r}",
+              file=sys.stderr)
+        return 2
+
+    targets, skipped_files, skipped_hidden_dirs = collect_folder_files(
+        args.input, exts)
+
+    # 全ファイルをメモリ上で処理・検証する (この間は何も書かない)。
+    # 連番と same-value の表はフォルダ全体で 1 つ。
+    state = _RedactState()
+    symbol_stats = {}   # 記号 -> {"ordinal", "occurrences", "files"}
+    file_records = []
+    outputs = []        # (相対パス, 出力バイト列) — 書き込みは最後の一括で
+    name_matches = 0
+    for idx, (rel, path) in enumerate(targets, 1):
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            print(f"sieve-redact: error: 入力ファイルを読めません: "
+                  f"{rel}: {exc}", file=sys.stderr)
+            return 1
+        try:
+            text = data.decode(enc)  # 厳密デコード (自動判定なし)
+        except UnicodeDecodeError as exc:
+            print(f"sieve-redact: error: 入力を {enc_label} として"
+                  f"解釈できません: {rel}: {exc}", file=sys.stderr)
+            return 1
+        out_text, redactions = _apply_redactions(text, rules, state)
+        out_bytes = out_text.encode("utf-8")
+        # 完全性の領域は単一ファイルと同じく UTF-8 (--from-encoding の
+        # ときはデコード済み入力を UTF-8 にした列と比べる)。
+        if args.from_encoding:
+            canonical = text.encode("utf-8")
+        else:
+            canonical = data
+        integrity_ok = verify_byte_integrity(canonical, out_bytes,
+                                             redactions)
+        if args.strict and not integrity_ok:
+            print("sieve-redact: error: 他バイト完全性の検証に失敗 —"
+                  f" --strict により出力を拒否します: {rel}",
+                  file=sys.stderr)
+            return 3
+        appearance = measure_pattern_appearance(out_text, rules)
+        # 記号の統計をこのファイルぶんだけ吸い上げる (連番の表と
+        # same-value の表は共有のまま残る)。
+        for sym, count in state.symbols_used.items():
+            stats = symbol_stats.get(sym)
+            if stats is None:
+                stats = {"ordinal": state.symbol_numbers[sym],
+                         "occurrences": 0, "files": set()}
+                symbol_stats[sym] = stats
+            stats["occurrences"] += count
+            stats["files"].add(idx)
+        state.symbols_used = {}
+        if _path_matches_any_rule(rel, rules):
+            name_matches += 1
+        file_records.append({
+            "index": idx,
+            "path_sha256": hashlib.sha256(
+                rel.encode("utf-8", "surrogateescape")).hexdigest(),
+            "input_bytes": len(canonical),
+            "output_bytes": len(out_bytes),
+            "total_redactions": len(redactions),
+            "byte_integrity_verified": integrity_ok,
+            "pattern_appearance_in_output": appearance,
+            "redactions": redactions,
+        })
+        outputs.append((rel, out_bytes))
+
+    # 全ファイルの処理と検証が済んだので、ここで初めて書き込む。
+    try:
+        os.mkdir(out_dir)
+    except OSError as exc:
+        print(f"sieve-redact: error: 出力フォルダを作れません: {exc}",
+              file=sys.stderr)
+        return 1
+    for rel, out_bytes in outputs:
+        dest = Path(out_dir) / rel
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(dest, out_bytes)
+        except OSError as exc:
+            print(f"sieve-redact: error: 出力ファイルを書けません: "
+                  f"{exc}", file=sys.stderr)
+            return 1
+
+    totals = {
+        "files": len(file_records),
+        "redactions": sum(r["total_redactions"] for r in file_records),
+        "skipped_files": skipped_files,
+        "skipped_hidden_dirs": skipped_hidden_dirs,
+        "name_matches": name_matches,
+    }
+    symbols = None
+    if any(r.mode in ("label", "alias", "same-value") for r in rules):
+        symbols = [
+            {"symbol": sym,
+             "occurrences": stats["occurrences"],
+             "files": len(stats["files"])}
+            for sym, stats in sorted(symbol_stats.items(),
+                                     key=lambda kv: kv[1]["ordinal"])
+        ]
+    if args.receipt:
+        receipt = build_folder_receipt(file_records, totals, symbols)
+        try:
+            _atomic_write(
+                args.receipt,
+                (json.dumps(receipt, ensure_ascii=False, indent=2)
+                 + "\n").encode("utf-8"))
+        except OSError as exc:
+            print(f"sieve-redact: error: レシートを書けません: {exc}",
+                  file=sys.stderr)
+            return 1
+    print(human_folder_receipt(args.lang, file_records, totals, symbols))
+    return 0
+
+
 # --------------------------------------------------------------- CLI
 
 class _MatcherAction(argparse.Action):
@@ -1502,9 +1910,10 @@ def build_argparser():
         prog="sieve-redact",
         description="Sieve Redact — 決定的なテキスト redaction"
                     " (生文字列一致のみ・正規表現は扱わない)")
-    parser.add_argument("input", help="入力テキストファイル"
-                                     " (既定は UTF-8・--from-encoding で"
-                                     " 文字コードを指定可)")
+    parser.add_argument("input", help="入力テキストファイルまたはフォルダ"
+                                     " (フォルダのときは下の対象ファイルを"
+                                     "一括処理する。既定は UTF-8・"
+                                     "--from-encoding で文字コードを指定可)")
     parser.add_argument("-o", "--output", required=True,
                         help="出力先 (入力と同一パスは拒否 — in-place 不可"
                              "・出力は常に UTF-8)")
@@ -1550,6 +1959,10 @@ def build_argparser():
                              " 解釈できない入力は rc1)。出力は常に"
                              " UTF-8 — 完全性と受領書のバイト数は"
                              " UTF-8 の領域で測る。既定は UTF-8 のみ")
+    parser.add_argument("--ext", metavar="LIST", default=DEFAULT_EXT_LIST,
+                        help="フォルダ入力で処理する拡張子 (カンマ区切り・"
+                             "大小同一・既定 .md,.txt。単一ファイルの"
+                             "入力では使用しません)")
     parser.add_argument("--strict", action="store_true",
                         help="他バイト完全性の検証に失敗したら出力せず終了コード 3")
     parser.add_argument("--receipt", metavar="FILE",
@@ -1829,6 +2242,13 @@ def main(argv=None):
             args.region = config_regions
     elif args.region:
         args.region = list(args.region)
+
+    # フォルダ入力: フォルダ処理の経路へ (v0.13.0)。
+    # 入力がフォルダのときだけフォルダの動作になる (ファイルは従来どおり)。
+    # --region との併用は main_folder が拒否する (rc2)。
+    if os.path.isdir(args.input):
+        sys.exit(main_folder(args, config_matchers))
+
     if args.region:
         if config_matchers:
             print("sieve-redact: error: config rule/builtin lines cannot "
@@ -1856,45 +2276,8 @@ def main(argv=None):
         enc = "utf-8"
         enc_label = "UTF-8"
 
-    # ルール構築: config → CLI 左から右。
-    # --from-lens はそのフラグ位置で初出順・重複排除の chars ルールに展開
-    # (twin あり → replace / なし → delete)。
-    try:
-        rules = []
-        index = 1
-        for kind, spec in config_matchers:
-            if kind == "builtin":
-                rules.append(parse_builtin(spec, index))
-            else:
-                rules.append(parse_rule(spec, index))
-            index += 1
-        for kind, spec in (args.matchers or []):
-            if kind == "fromlens":
-                try:
-                    entries = load_lens_codepoints(spec)
-                except OSError as exc:
-                    print(f"sieve-redact: error: --from-lens を読めません: {exc}",
-                          file=sys.stderr)
-                    raise SystemExit(1)
-                for canon, twin in entries:  # 初出順・重複排除
-                    if twin is None:
-                        rules.append(
-                            parse_builtin(f"chars:{canon}:delete", index))
-                    else:
-                        twin_ch = chr(int(twin[2:], 16))
-                        rules.append(
-                            parse_builtin(
-                                f"chars:{canon}:replace:{twin_ch}", index))
-                    index += 1
-            else:
-                if kind == "builtin":
-                    rules.append(parse_builtin(spec, index))
-                else:
-                    rules.append(parse_rule(spec, index))
-                index += 1
-    except UsageError as exc:
-        print(f"sieve-redact: error: {exc}", file=sys.stderr)
-        raise SystemExit(2)
+    # ルール構築: config → CLI 左から右 (--from-lens はフラグ位置で展開)。
+    rules = _build_rules(config_matchers, args.matchers)
 
     if _same_target_file(args.input, args.output):
         print("sieve-redact: error: in-place は禁止です"
