@@ -27,6 +27,13 @@ v0.13: フォルダ全体の一括マスキング (入力がフォルダのと�
       コードポイント昇順・連番と same-value の表はフォルダ全体で
       1 つ・全ファイルの処理と検証の後に書き込む・受領書には
       本文もパスも載せず順序の番号とハッシュで示す)
+v0.14: Word 文書 (.docx) のマスキング — 本文・表・見出し・脚注・
+      文末脚注・ヘッダー・フッター・テキストボックスを
+      run の区切りをまたいで照合し、置換後の書式は一致の最初の
+      run に寄せる。文書プロパティは既定で除き --keep-properties で
+      残す。コメントは既定で除き --keep-comments で残して
+      マスキングする。変更履歴は承諾した後の本文になる。出力の
+      zip は部品の順序と圧縮を保って決定的に作り直す (日時は固定値)。
 
 コア不変条件:
   - 依存は stdlib のみ / 決定的 / オフライン / テレメトリなし
@@ -46,15 +53,20 @@ import argparse
 import bisect
 import codecs
 import hashlib
+import io
 import json
 import os
+import posixpath
+import re
 import sys
 import tempfile
 import warnings
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from collections import namedtuple
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 
 # 画像モードで読み込む画像の画素数上限 (v0.9.1・A-1)。
 # ヘッダから取得した寸法で重い処理 (画素のループ・整合検査) の前に拒否する。
@@ -270,8 +282,76 @@ MODES = ("delete", "mosaic", "label", "noise", "decor", "replace",
 DEFAULT_LABEL_PREFIX = "[REDACTED]"
 DEFAULT_DECOR = "..."
 NOISE_SAME_CLASS = "same-class"
-# フォルダ処理の既定の拡張子 (--ext・v0.13.0)。大小同一で比較する。
-DEFAULT_EXT_LIST = ".md,.txt"
+# フォルダ処理の既定の拡張子 (--ext・v0.13.0 から .docx を追加、
+# v0.14.0)。大小同一で比較する。
+DEFAULT_EXT_LIST = ".md,.txt,.docx"
+
+# ----------------------------------------------------- Word 文書 (.docx)
+# v0.14.0 の閉じた語彙。受領書の docx の項と README 英日の語の表は
+# この 2 つの定数と一致させる (tests/test_v0_14_0_docx.py が固定する)。
+DOCX_PART_TYPES = ("body", "footnotes", "endnotes", "header", "footer",
+                   "comments")
+DOCX_RECEIPT_KEYS = ("processed_parts", "removed_comments",
+                     "removed_revisions", "emptied_properties",
+                     "unprocessed_parts", "integrity_definition")
+DOCX_INTEGRITY_DEFINITION = (
+    "unchanged parts are byte-identical to the input parts;"
+    " rewritten text parts re-parse and their paragraph text"
+    " outside the matches equals the input paragraph text")
+
+# 展開の上限 (中央ディレクトリだけで判定し、部品を展開する前に拒否する)。
+# 総展開サイズ 256 MiB / 部品数 4096 / 部品ごとの圧縮率 200 倍。
+MAX_DOCX_TOTAL_UNCOMPRESSED = 268435456
+MAX_DOCX_ENTRIES = 4096
+MAX_DOCX_COMPRESSION_RATIO = 200
+
+# 出力 zip の日時の固定値 (決定的出力 — 実行時刻を写さない)。
+_DOCX_ZIP_DATE_TIME = (1980, 1, 1, 0, 0, 0)
+
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_DC_NS = "http://purl.org/dc/elements/1.1/"
+_CP_NS = ("http://schemas.openxmlformats.org/package/2006/metadata/"
+          "core-properties")
+_EP_NS = ("http://schemas.openxmlformats.org/officeDocument/2006/"
+          "extended-properties")
+_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+def _w(tag):
+    """WordprocessingML 名前空間つきのタグ名。"""
+    return "{%s}%s" % (_W_NS, tag)
+
+
+_DOCX_MAIN = "word/document.xml"
+_DOCX_FOOTNOTES = "word/footnotes.xml"
+_DOCX_ENDNOTES = "word/endnotes.xml"
+_DOCX_COMMENTS = "word/comments.xml"
+# コメントの周辺部品 (コメントを除くときに一緒に除く)。
+_DOCX_COMMENT_SIBLINGS = ("word/commentsExtended.xml", "word/commentsIds.xml",
+                          "word/commentsExtensible.xml")
+_DOCX_HEADER_RE = re.compile(r"^word/header\d+\.xml$")
+_DOCX_FOOTER_RE = re.compile(r"^word/footer\d+\.xml$")
+_DOCX_RELS_RE = re.compile(r"^(.*/)?_rels/[^/]+\.rels$")
+_DOCX_ENCRYPTED_NAMES = frozenset(("encryptedpackage", "encryptioninfo"))
+# 変更履歴の記録要素 (承諾で消す)。ins / del / moveFrom / moveTo は
+# 文脈 (trPr / rPr) で扱いを変えるため別扱い。
+_DOCX_CHANGE_TAGS = tuple(
+    _w(tag) for tag in
+    ("rPrChange", "pPrChange", "sectPrChange", "tblPrChange", "trPrChange",
+     "tcPrChange", "numberingChange", "tblGridChange", "cellIns", "cellDel",
+     "moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart",
+     "moveToRangeEnd", "customXmlInsRangeStart", "customXmlInsRangeEnd",
+     "customXmlDelRangeStart", "customXmlDelRangeEnd",
+     "customXmlMoveRangeStart", "customXmlMoveRangeEnd"))
+# 段落ビューのプレースホルダ (照合用の 1 文字): タブ・改行・
+# ノーブレークハイフン。改行とタブは照合を区切り、
+# ノーブレークハイフンは正規化ビューで '-' に畳まれる (電話番号の
+# 区切りとして働く)。
+_DOCX_TAB_CHAR = "\t"
+_DOCX_BREAK_CHAR = "\n"
+_DOCX_NBHYPHEN_CHAR = "\u2010"
 
 # v0.11.0: 検査桁つき組込 3 種の「ちょうど」桁幅 (極大 digit run の長さ)。
 # mynumber = 12 (本体 11 + 検査 1) / corporate-jp = 13 (検査 1 + 基礎 12) /
@@ -1302,20 +1382,23 @@ def apply_redactions(text, rules):
     return _apply_redactions(text, rules, _RedactState())
 
 
-def _apply_redactions(text, rules, state):
-    """apply_redactions の本体 (状態を引数で受ける内部関数)。
+def _collect_confirmed(text, rules, norm_text=None, digit_text=None,
+                       span_rejected=None):
+    """全ルールの一致を列挙し、確定区間へ解決する (共通部)。
 
-    state は呼び出し側が用意する _RedactState — フォルダ処理では
-    全ファイルで 1 つの状態を共有し、連番と same-value の表が
-    フォルダ全体で 1 つになる (v0.13.0)。
+    ルールは宣言順に試行し、既確定区間と重なる後発マッチは捨てる。
+    確定区間は常に非交差なので、開始位置の整列配列 + 2 分探索で
+    重なりを判定する (v0.9.1・A-5 — v0.9.0 は全確定区間への線形走査で
+    件数の 2 乗で遅かった。結果は素朴な実装と完全一致。
+    tests/test_v0_9_1_hardening.py の参照実装がそれを固定する)。
+    span_rejected(start, length) が真の一致は確定前に棄てる
+    (docx 経路: 段落ビューのプレースホルダ跨ぎ)。postal-jp /
+    phone-jp の第 2 ビューは遅延計算し、戻り値で返す (呼び出し側が
+    受領書の normalized 判定で再利用する)。戻り値:
+    ((start, length, rule) の位置昇順リスト, norm_text, digit_text)。
     """
-    norm_text = normalize_text(text)
-    digit_text = None  # postal-jp / phone-jp のルールがあれば遅延計算
-    # ルールは宣言順に試行し、既確定区間と重なる後発マッチは捨てる。
-    # 確定区間は常に非交差なので、開始位置の整列配列 + 2 分探索で
-    # 重なりを判定する (v0.9.1・A-5 — v0.9.0 は全確定区間への線形走査で
-    # 件数の 2 乗で遅かった。結果は素朴な実装と完全一致。
-    # tests/test_v0_9_1_hardening.py の参照実装がそれを固定する)。
+    if norm_text is None:
+        norm_text = normalize_text(text)
     confirmed = []  # (開始文字位置, 長さ, Rule)
     starts = []     # 確定区間の開始位置 (整列・非交差)
     ends = []       # 確定区間の終了位置 (開始位置と同順で整列)
@@ -1326,6 +1409,8 @@ def _apply_redactions(text, rules, state):
         for start, length in enumerate_matches(text, rule, norm_text,
                                                digit_text):
             if rule.word_unit and not word_unit_ok(text, start, length):
+                continue
+            if span_rejected is not None and span_rejected(start, length):
                 continue
             end = start + length
             # 最後の「start 未満で終わる可能性がある」区間だけ調べる:
@@ -1340,11 +1425,78 @@ def _apply_redactions(text, rules, state):
             confirmed.append((start, length, rule))
     # 確定した全区間は位置昇順でソートしてから適用
     confirmed.sort(key=lambda c: (c[0], c[1]))
+    return confirmed, norm_text, digit_text
 
+
+def _compute_replacement(seg, rule, state, text, norm_text, digit_text,
+                         offs, start, length):
+    """1 つの確定区間の置換文字列 (全様式の共通部)。
+
+    位置・状態・受領書の記録だけを扱い、出力テキストの構築は
+    呼び出し側が行う (テキスト経路と docx 経路で同じ意味の
+    置換になる)。連番と same-value の表は渡された state に記録する。
+    """
+    if rule.mode == "delete":
+        return ""
+    if rule.mode == "mosaic":
+        return "█" * length  # 1 文字ごとに埋め (文字数保存)
+    if rule.mode in ("label", "alias"):
+        # 連番 = 位置昇順の適用順・1 起 (label と alias で通し)。
+        state.label_counter += 1
+        repl = f"{rule.arg}{state.label_counter}"
+        _record_symbol(state, repl, state.label_counter)
+        return repl
+    if rule.mode == "same-value":
+        # 同じ値には同じ記号 — 初出のときだけカウンタを進め、
+        # 以降は同じ記号を再用する (番号を消費しない)。
+        key = _same_value_key(text, start, length, rule,
+                              norm_text, digit_text)
+        symbol = state.same_seen.get(key)
+        if symbol is None:
+            state.label_counter += 1
+            symbol = f"{rule.arg}{state.label_counter}"
+            state.same_seen[key] = symbol
+            ordinal = state.label_counter
+        else:
+            ordinal = state.symbol_numbers[symbol]
+        repl = symbol
+        _record_symbol(state, symbol, ordinal)
+        return repl
+    if rule.mode == "decor":
+        return f"{rule.arg}{seg}{rule.arg}"
+    if rule.mode == "replace":
+        return rule.arg  # 区間を ARG で一括置換 (1 回)
+    # noise
+    pieces = []
+    for k, ch in enumerate(seg):
+        pool_name = rule.arg if rule.arg is not None else classify(ch)
+        if (pool_name is None and rule.kind == "builtin"
+                and rule.name in _NORMALIZED_BUILTINS):
+            # 正規化ビューで照合したクラス外文字 (全角数字など)
+            # は正規化後のクラスで same-class 置換する
+            pool_name = classify(norm_text[start + k])
+        if pool_name is None:
+            pieces.append(ch)  # クラス外は same-class では据え置き
+        else:
+            pool = CLASS_CHARS[pool_name]
+            pieces.append(
+                noise_char(rule.seed, offs[start + k], ch, pool))
+    return "".join(pieces)
+
+
+def _apply_redactions(text, rules, state):
+    """apply_redactions の本体 (状態を引数で受ける内部関数)。
+
+    state は呼び出し側が用意する _RedactState — フォルダ処理では
+    全ファイルで 1 つの状態を共有し、連番と same-value の表が
+    フォルダ全体で 1 つになる (v0.13.0)。
+    """
+    confirmed, norm_text, digit_text = _collect_confirmed(text, rules)
     offs = char_byte_offsets(text)
     # 厳密に UTF-8 デコード済みなので再エンコードは元バイト列と完全一致する
     data = text.encode("utf-8")
 
+    # 確定区間の置換と受領書の記録 (置換文字列の計算は共通部)。
     out_parts = []
     redactions = []
     same_seen = state.same_seen
@@ -1354,50 +1506,8 @@ def _apply_redactions(text, rules, state):
         seg = text[start:start + length]
         seg_bytes = data[offs[start]:offs[start + length]]
 
-        if rule.mode == "delete":
-            repl = ""
-        elif rule.mode == "mosaic":
-            repl = "█" * length  # 1 文字ごとに埋め (文字数保存)
-        elif rule.mode in ("label", "alias"):
-            # 連番 = 位置昇順の適用順・1 起 (label と alias で通し)。
-            state.label_counter += 1
-            repl = f"{rule.arg}{state.label_counter}"
-            _record_symbol(state, repl, state.label_counter)
-        elif rule.mode == "same-value":
-            # 同じ値には同じ記号 — 初出のときだけカウンタを進め、
-            # 以降は同じ記号を再用する (番号を消費しない)。
-            key = _same_value_key(text, start, length, rule,
-                                  norm_text, digit_text)
-            symbol = same_seen.get(key)
-            if symbol is None:
-                state.label_counter += 1
-                symbol = f"{rule.arg}{state.label_counter}"
-                same_seen[key] = symbol
-                ordinal = state.label_counter
-            else:
-                ordinal = state.symbol_numbers[symbol]
-            repl = symbol
-            _record_symbol(state, symbol, ordinal)
-        elif rule.mode == "decor":
-            repl = f"{rule.arg}{seg}{rule.arg}"
-        elif rule.mode == "replace":
-            repl = rule.arg  # 区間を ARG で一括置換 (1 回)
-        else:  # noise
-            pieces = []
-            for k, ch in enumerate(seg):
-                pool_name = rule.arg if rule.arg is not None else classify(ch)
-                if (pool_name is None and rule.kind == "builtin"
-                        and rule.name in _NORMALIZED_BUILTINS):
-                    # 正規化ビューで照合したクラス外文字 (全角数字など)
-                    # は正規化後のクラスで same-class 置換する
-                    pool_name = classify(norm_text[start + k])
-                if pool_name is None:
-                    pieces.append(ch)  # クラス外は same-class では据え置き
-                else:
-                    pool = CLASS_CHARS[pool_name]
-                    pieces.append(
-                        noise_char(rule.seed, offs[start + k], ch, pool))
-            repl = "".join(pieces)
+        repl = _compute_replacement(seg, rule, state, text, norm_text,
+                                    digit_text, offs, start, length)
 
         out_parts.append(repl)
         entry = {
@@ -1788,28 +1898,49 @@ def main_folder(args, config_matchers):
             print(f"sieve-redact: error: 入力ファイルを読めません: "
                   f"{rel}: {exc}", file=sys.stderr)
             return 1
-        try:
-            text = data.decode(enc)  # 厳密デコード (自動判定なし)
-        except UnicodeDecodeError as exc:
-            print(f"sieve-redact: error: 入力を {enc_label} として"
-                  f"解釈できません: {rel}: {exc}", file=sys.stderr)
-            return 1
-        out_text, redactions = _apply_redactions(text, rules, state)
-        out_bytes = out_text.encode("utf-8")
-        # 完全性の領域は単一ファイルと同じく UTF-8 (--from-encoding の
-        # ときはデコード済み入力を UTF-8 にした列と比べる)。
-        if args.from_encoding:
-            canonical = text.encode("utf-8")
+        docx_item = None
+        appearance = "none"
+        integrity_ok = False
+        redactions = []
+        input_len = len(data)
+        if _docx_is_docx(rel):
+            # Word 文書 — フォルダの連番と same-value の表を共有する。
+            # 形式の拒否は 1 ファイルの読めない/解釈できないのと同じ
+            # 取り扱い (何も書かず rc1)。
+            try:
+                out_bytes, redactions, docx_item, integrity_ok, \
+                    appearance = _docx_build(
+                        data, rules, state,
+                        getattr(args, "keep_properties", False),
+                        getattr(args, "keep_comments", False))
+            except DocxFormatError as exc:
+                print(f"sieve-redact: error: 入力ファイルを読めません: "
+                      f"{rel}: docx を読めません: {exc}", file=sys.stderr)
+                return 1
         else:
-            canonical = data
-        integrity_ok = verify_byte_integrity(canonical, out_bytes,
-                                             redactions)
+            try:
+                text = data.decode(enc)  # 厳密デコード (自動判定なし)
+            except UnicodeDecodeError as exc:
+                print(f"sieve-redact: error: 入力を {enc_label} として"
+                      f"解釈できません: {rel}: {exc}", file=sys.stderr)
+                return 1
+            out_text, redactions = _apply_redactions(text, rules, state)
+            out_bytes = out_text.encode("utf-8")
+            # 完全性の領域は単一ファイルと同じく UTF-8 (--from-encoding の
+            # ときはデコード済み入力を UTF-8 にした列と比べる)。
+            if args.from_encoding:
+                canonical = text.encode("utf-8")
+            else:
+                canonical = data
+            integrity_ok = verify_byte_integrity(canonical, out_bytes,
+                                                 redactions)
+            appearance = measure_pattern_appearance(out_text, rules)
+            input_len = len(canonical)
         if args.strict and not integrity_ok:
             print("sieve-redact: error: 他バイト完全性の検証に失敗 —"
                   f" --strict により出力を拒否します: {rel}",
                   file=sys.stderr)
             return 3
-        appearance = measure_pattern_appearance(out_text, rules)
         # 記号の統計をこのファイルぶんだけ吸い上げる (連番の表と
         # same-value の表は共有のまま残る)。
         for sym, count in state.symbols_used.items():
@@ -1823,17 +1954,20 @@ def main_folder(args, config_matchers):
         state.symbols_used = {}
         if _path_matches_any_rule(rel, rules):
             name_matches += 1
-        file_records.append({
+        record = {
             "index": idx,
             "path_sha256": hashlib.sha256(
                 rel.encode("utf-8", "surrogateescape")).hexdigest(),
-            "input_bytes": len(canonical),
+            "input_bytes": input_len,
             "output_bytes": len(out_bytes),
             "total_redactions": len(redactions),
             "byte_integrity_verified": integrity_ok,
             "pattern_appearance_in_output": appearance,
             "redactions": redactions,
-        })
+        }
+        if docx_item is not None:
+            record["docx"] = build_docx_receipt_item(docx_item)
+        file_records.append(record)
         outputs.append((rel, out_bytes))
 
     # 全ファイルの処理と検証が済んだので、ここで初めて書き込む。
@@ -1884,6 +2018,881 @@ def main_folder(args, config_matchers):
     return 0
 
 
+# --------------------------------------------------------------- Word 文書
+# 入力の拡張子が .docx (大小同一) のときだけ使う経路 (v0.14.0)。
+# テキスト・フォルダ・画像の各経路と出力・受領書・終了符号は独立。
+# 部品の展開の前に中央ディレクトリだけで門番し、出力の zip は部品の
+# 順序と圧縮を保って日時固定で作り直す。受領書には本文・パス・部品名を
+# 載せない (部品は種別の語と件数で示す)。
+
+class DocxFormatError(Exception):
+    """docx 入力が壊れている・暗号化されている・上限超過 (rc2)。"""
+
+
+_DOCX_XMLNS_RE = re.compile(
+    r'xmlns(?::([A-Za-z_][\w.\-]*))?="([^"]*)"')
+_DOCX_DECL_RE = re.compile(rb"^\s*<\?xml[^>]*\?>")
+
+
+def _docx_is_docx(path):
+    """入力パスが .docx (大小同一) か。"""
+    return os.path.splitext(path)[1].lower() == ".docx"
+
+
+def _docx_split_prolog(data):
+    """(XML 宣言のバイト列, 残り)。宣言が無ければ (b"", data)。"""
+    m = _DOCX_DECL_RE.match(data)
+    if m is None:
+        return b"", data
+    return data[:m.end()], data[m.end():]
+
+
+def _docx_register_namespaces(body):
+    """部品の宣言を名前空間の接頭辞として登録する。
+
+    変更部品の直列化で元の接頭辞を再現するため (mc:Ignorable は
+    接頭辞の名前を参照するため、名前の保存が意味を持つ)。
+    """
+    try:
+        text = body.decode("utf-8", "surrogateescape")
+    except (UnicodeDecodeError, ValueError):
+        return
+    for prefix, uri in _DOCX_XMLNS_RE.findall(text):
+        try:
+            ET.register_namespace(prefix, uri)
+        except ValueError:
+            continue
+
+
+def _docx_parse_xml(body):
+    """1 部品の XML を解析する (コメントと処理命令を保持)。"""
+    try:
+        parser = ET.XMLParser(target=ET.TreeBuilder(
+            insert_comments=True, insert_pis=True))
+        return ET.fromstring(body, parser=parser)
+    except ET.ParseError as exc:
+        raise DocxFormatError(f"XML is not well-formed: {exc}")
+
+
+def _docx_parse_part(data):
+    """1 部品を (root, prolog) で解析する。"""
+    prolog, body = _docx_split_prolog(data)
+    _docx_register_namespaces(body)
+    return _docx_parse_xml(body), prolog
+
+
+def _docx_root_start_tag(text):
+    """ルート要素の開始タグ (属性値内の引用符を拾わない走査)。"""
+    i = text.index("<")
+    j = i + 1
+    quote = None
+    while j < len(text):
+        c = text[j]
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == ">":
+            return text[i:j + 1]
+        j += 1
+    raise DocxFormatError("XML root start tag not found")
+
+
+def _docx_reconcile_namespaces(body, original_body):
+    """直列化で落ちた未使用の名前空間宣言をルートに戻す。
+
+    ET は木の中で使われた名前空間だけを出力する。元の部品が
+    mc:Ignorable などで参照する宣言を保つため、元のルート開始タグの
+    宣言のうち出力に無いものを末尾に足す (宣言の追記は決定的)。
+    body も original_body も宣言を除いた文字列。
+    """
+    out_tag = _docx_root_start_tag(body)
+    emitted = set(_DOCX_XMLNS_RE.findall(out_tag))
+    orig_tag = _docx_root_start_tag(original_body)
+    missing = []
+    seen = set()
+    for prefix, uri in _DOCX_XMLNS_RE.findall(orig_tag):
+        if (prefix, uri) in emitted or prefix in seen:
+            continue
+        seen.add(prefix)
+        missing.append((prefix, uri))
+    if not missing:
+        return body
+    extra = "".join(
+        f' xmlns="{uri}"' if prefix == "" else f' xmlns:{prefix}="{uri}"'
+        for prefix, uri in missing)
+    return body.replace(out_tag, out_tag[:-1] + extra + ">", 1)
+
+
+def _docx_serialize(root, prolog, original_data):
+    """木を元の宣言つきでバイト列へ戻す (未使用宣言を補完)。"""
+    body = ET.tostring(root, encoding="unicode")
+    _, original_body = _docx_split_prolog(original_data)
+    body = _docx_reconcile_namespaces(
+        body, original_body.decode("utf-8", "surrogateescape"))
+    return prolog + body.encode("utf-8")
+
+
+def _docx_gate(data):
+    """zip を展開せずに中央ディレクトリだけで門番する。
+
+    戻り値: (ZipFile, 部品情報のリスト — 元の順序)。拒否は
+    DocxFormatError。判定の対象: zip の形式・暗号化の痕・部品数・
+    総展開サイズ・部品ごとの圧縮率・部品名の重複・主部品の在庫。
+    部品の中身はまだ 1 バイトも展開しない。
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        raise DocxFormatError(f"not a zip archive: {exc}")
+    infos = zf.infolist()
+    if len(infos) > MAX_DOCX_ENTRIES:
+        zf.close()
+        raise DocxFormatError(
+            f"too many parts (limit: {MAX_DOCX_ENTRIES} parts)")
+    names = set()
+    total = 0
+    for zi in infos:
+        name = zi.filename
+        if name.rsplit("/", 1)[-1].lower() in _DOCX_ENCRYPTED_NAMES:
+            zf.close()
+            raise DocxFormatError("encrypted docx is not supported")
+        if name in names:
+            zf.close()
+            raise DocxFormatError(f"duplicate part name: {name}")
+        names.add(name)
+        size = zi.file_size
+        csize = zi.compress_size
+        if (size > 0 and csize > 0
+                and size / csize > MAX_DOCX_COMPRESSION_RATIO):
+            zf.close()
+            raise DocxFormatError(
+                "a part exceeds the compression ratio limit "
+                f"(limit: {MAX_DOCX_COMPRESSION_RATIO})")
+        total += size
+        if total > MAX_DOCX_TOTAL_UNCOMPRESSED:
+            zf.close()
+            raise DocxFormatError(
+                "the package exceeds the total size limit "
+                f"(limit: {MAX_DOCX_TOTAL_UNCOMPRESSED} bytes)")
+    if _DOCX_MAIN not in names:
+        zf.close()
+        raise DocxFormatError(
+            "not a docx package (word/document.xml is missing)")
+    return zf, infos
+
+
+def _docx_read_all(zf, infos):
+    """全部品を展開して読む (名前 -> バイト列、元の順序を保つ)。"""
+    entries = {}
+    try:
+        for zi in infos:
+            try:
+                entries[zi.filename] = zf.read(zi)
+            except (zipfile.BadZipFile, NotImplementedError, OSError,
+                    RuntimeError, ValueError) as exc:
+                raise DocxFormatError(
+                    f"cannot read part {zi.filename}: {exc}")
+    finally:
+        zf.close()
+    return entries
+
+
+def _docx_build_parent_map(root):
+    return {child: parent for parent in root.iter() for child in parent}
+
+
+def _docx_paragraph_view(p):
+    """段落ビュー: (連結した文字列, 文字ごとの出処)。
+
+    文字の出処は (w:t 要素, 要素内の位置) — プレースホルダ
+    (タブ・改行・ノーブレークハイフン) は None を置く。
+    テキストボックスの中 (w:txbxContent) はこの段落のビューに入れない
+    (その中の段落は別の段落として処理する)。w:pPr の中 (タブ停止位置
+    など) と w:delText・w:instrText は表示文字ではないので入れない。
+    """
+    pieces = []
+    origins = []
+    tab = _w("tab")
+    br = _w("br")
+    cr = _w("cr")
+    nbh = _w("noBreakHyphen")
+    txbx = _w("txbxContent")
+    ppr = _w("pPr")
+
+    def visit(el):
+        tag = el.tag
+        if tag == _w("t"):
+            text = el.text or ""
+            for i, ch in enumerate(text):
+                pieces.append(ch)
+                origins.append((el, i))
+            return
+        if tag == tab:
+            pieces.append(_DOCX_TAB_CHAR)
+            origins.append(None)
+            return
+        if tag in (br, cr):
+            pieces.append(_DOCX_BREAK_CHAR)
+            origins.append(None)
+            return
+        if tag == nbh:
+            pieces.append(_DOCX_NBHYPHEN_CHAR)
+            origins.append(None)
+            return
+        if tag == txbx or tag == ppr:
+            return
+        for child in el:
+            visit(child)
+
+    for child in p:
+        visit(child)
+    return "".join(pieces), origins
+
+
+def _docx_span_rejector(origins):
+    """プレースホルダ跨ぎの一致を棄てる述語 (累積和で判定)。"""
+    acc = [0]
+    for origin in origins:
+        acc.append(acc[-1] + (1 if origin is None else 0))
+
+    def reject(start, length):
+        return acc[start + length] - acc[start] > 0
+
+    return reject
+
+
+def _docx_fix_space(el):
+    """書き込んだ w:t の前後に空白があれば preserve を付ける。"""
+    text = el.text or ""
+    if text and (text[:1].isspace() or text[-1:].isspace()):
+        el.set(_XML_SPACE, "preserve")
+
+
+def _docx_write_span(origins, start, length, rule, repl):
+    """1 つの確定区間を run の w:t へ書き込む。
+
+    呼び出し順は位置降順 (先に書いた編集が後の編集の位置をずらさない)。
+    置換後の書式は一致の最初の run に寄せる: 置換文字列は一致の最初の
+    文字の w:t に入り、一致の残りの文字は各 w:t から除去する。
+    decor だけは元文字列を残すため、接頭辞を最初の w:t の一致開始位置
+    に挿入し、接尾辞を最後の文字の w:t の一致終了位置に挿入する。
+    """
+    if length <= 0:
+        return
+    first_el, first_i = origins[start]
+    last_el, last_j = origins[start + length - 1]
+    if rule.mode == "decor":
+        arg = rule.arg
+        t = first_el.text or ""
+        if first_el is last_el:
+            first_el.text = (t[:first_i] + arg + t[first_i:first_j + 1]
+                             + arg + t[first_j + 1:])
+            _docx_fix_space(first_el)
+            return
+        first_el.text = t[:first_i] + arg + t[first_i:]
+        _docx_fix_space(first_el)
+        count_last = sum(
+            1 for i in range(start, start + length)
+            if origins[i][0] is last_el)
+        last_i = last_j + 1 - count_last
+        lt = last_el.text or ""
+        last_el.text = lt[:last_i] + arg + lt[last_j + 1:]
+        _docx_fix_space(last_el)
+        return
+    if first_el is last_el:
+        t = first_el.text or ""
+        first_el.text = t[:first_i] + repl + t[first_i + length:]
+        _docx_fix_space(first_el)
+        return
+    count_first = sum(
+        1 for i in range(start, start + length)
+        if origins[i][0] is first_el)
+    count_last = sum(
+        1 for i in range(start, start + length)
+        if origins[i][0] is last_el)
+    t = first_el.text or ""
+    first_el.text = t[:first_i] + repl + t[first_i + count_first:]
+    _docx_fix_space(first_el)
+    lt = last_el.text or ""
+    last_el.text = lt[:last_j + 1 - count_last] + lt[last_j + 1:]
+    _docx_fix_space(last_el)
+    done = {id(first_el), id(last_el)}
+    for i in range(start, start + length):
+        el = origins[i][0]
+        if id(el) not in done:
+            done.add(id(el))
+            el.text = ""
+
+
+def _docx_accept_revisions(root):
+    """変更履歴を「承諾した後の本文」にする。戻り値は処理した件数。
+
+    行の削除 (trPr/del) は行ごと除き、内容の削除 (del・moveFrom) は
+    中ごと除き、挿入 (ins・moveTo) は解_wrapして中身を残す。書式や
+    範囲の記録要素は消す。段落記号の削除 (pPr の rPr の del) は次の
+    段落との統合になる (次の段落が無ければ記録だけ消す)。
+    """
+    count = 0
+    tag_del = _w("del")
+    tag_ins = _w("ins")
+    tag_move_from = _w("moveFrom")
+    tag_move_to = _w("moveTo")
+    tag_tr_pr = _w("trPr")
+    tag_r_pr = _w("rPr")
+    tag_p_pr = _w("pPr")
+    tag_tr = _w("tr")
+
+    # 1) 行の削除と行の挿入の記録 (trPr の中の del / ins)
+    parent = _docx_build_parent_map(root)
+    for el in list(root.iter()):
+        p = parent.get(el)
+        if p is None or p.tag != tag_tr_pr:
+            continue
+        if el.tag == tag_del:
+            row = parent.get(p)
+            if row is not None and row.tag == tag_tr:
+                grand = parent.get(row)
+                if grand is not None:
+                    grand.remove(row)
+                    count += 1
+        elif el.tag == tag_ins:
+            p.remove(el)
+            count += 1
+
+    # 2) 内容の削除 (del・moveFrom — trPr / rPr の中は記録なので除外)
+    doomed = []
+
+    def collect_deletions(el):
+        for child in list(el):
+            if (child.tag in (tag_del, tag_move_from)
+                    and el.tag not in (tag_tr_pr, tag_r_pr)):
+                doomed.append((el, child))
+            else:
+                collect_deletions(child)
+
+    collect_deletions(root)
+    for p, el in doomed:
+        try:
+            p.remove(el)
+            count += 1
+        except ValueError:
+            continue
+
+    # 3) 挿入の解_wrap (ins・moveTo — trPr / rPr の中は記録なので除外)
+    def unwrap_pass(parent, el):
+        for child in list(el):
+            unwrap_pass(el, child)
+        if (parent is None or el.tag not in (tag_ins, tag_move_to)
+                or parent.tag in (tag_tr_pr, tag_r_pr)):
+            return
+        index = list(parent).index(el)
+        for offset, child in enumerate(list(el)):
+            parent.insert(index + offset, child)
+        parent.remove(el)
+        unwrap_pass.count += 1
+
+    unwrap_pass.count = count
+    unwrap_pass(None, root)
+    count = unwrap_pass.count
+
+    # 4) 書式・範囲・セルの記録要素と rPr の中の ins / del —
+    #    現在の木をたどって集める (1)〜3) で除いた部分は見ない)
+    parent = _docx_build_parent_map(root)
+    doomed = []
+
+    def collect_markers(el):
+        for child in list(el):
+            if child.tag in (tag_ins, tag_del, tag_move_from, tag_move_to,
+                             *_DOCX_CHANGE_TAGS):
+                if el.tag == tag_r_pr and child.tag == tag_del:
+                    grand = parent.get(el)
+                    if grand is not None and grand.tag == tag_p_pr:
+                        continue  # 段落記号の削除は 5) の統合で処理する
+                doomed.append((el, child))
+                continue  # 記録の中は見ない (丸ごと除く)
+            collect_markers(child)
+
+    collect_markers(root)
+    for p, el in doomed:
+        try:
+            p.remove(el)
+            count += 1
+        except ValueError:
+            continue
+
+    # 5) 段落記号の削除 — 段落を次の段落に統合する
+    parent = _docx_build_parent_map(root)
+    for p in list(root.iter(_w("p"))):
+        ppr = p.find(_w("pPr"))
+        if ppr is None:
+            continue
+        rpr = ppr.find(_w("rPr"))
+        if rpr is None:
+            continue
+        del_marker = rpr.find(tag_del)
+        if del_marker is None:
+            continue
+        container = parent.get(p)
+        if container is None:
+            continue
+        rpr.remove(del_marker)
+        siblings = list(container)
+        index = siblings.index(p)
+        nxt = siblings[index + 1] if index + 1 < len(siblings) else None
+        if nxt is not None and nxt.tag == _w("p"):
+            for offset, child in enumerate(
+                    [c for c in list(p) if c is not ppr]):
+                nxt.insert(offset, child)
+            container.remove(p)
+        count += 1
+    return count
+
+
+def _docx_strip_comment_anchors(root):
+    """コメントの anchor 要素 (範囲と参照) を取り除く。
+
+    戻り値は取り除いた要素の数 (部品を書き直すかの判定に使う)。
+    """
+    targets = {_w(tag) for tag in
+               ("commentRangeStart", "commentRangeEnd", "commentReference")}
+    parent = _docx_build_parent_map(root)
+    removed = 0
+    for el in list(root.iter()):
+        if el.tag not in targets:
+            continue
+        p = parent.get(el)
+        if p is None:
+            continue
+        try:
+            p.remove(el)
+            removed += 1
+        except ValueError:
+            continue
+    return removed
+
+
+def _docx_empty_properties(entries, changed):
+    """文書プロパティ (作成者・最終更新者・会社・タイトル) を除く。
+
+    戻り値は除いた要素の数。部品が無い・要素が無い場合は何もしない
+    (部品も変えない)。--keep-properties のときは呼び出さない。
+    """
+    count = 0
+    core = entries.get("docProps/core.xml")
+    if core is not None:
+        root, prolog = _docx_parse_part(core)
+        removed_any = False
+        parent = _docx_build_parent_map(root)
+        for tag in (_dc("creator"), _cp("lastModifiedBy"), _dc("title")):
+            for el in list(root.iter(tag)):
+                p = parent.get(el)
+                if p is None:
+                    continue
+                p.remove(el)
+                count += 1
+                removed_any = True
+        if removed_any:
+            changed["docProps/core.xml"] = _docx_serialize(
+                root, prolog, core)
+    app = entries.get("docProps/app.xml")
+    if app is not None:
+        root, prolog = _docx_parse_part(app)
+        parent = _docx_build_parent_map(root)
+        removed_any = False
+        for el in list(root.iter(_ep("Company"))):
+            p = parent.get(el)
+            if p is None:
+                continue
+            p.remove(el)
+            count += 1
+            removed_any = True
+        if removed_any:
+            changed["docProps/app.xml"] = _docx_serialize(root, prolog, app)
+    return count
+
+
+def _dc(local):
+    return "{%s}%s" % (_DC_NS, local)
+
+
+def _cp(local):
+    return "{%s}%s" % (_CP_NS, local)
+
+
+def _ep(local):
+    return "{%s}%s" % (_EP_NS, local)
+
+
+def _docx_resolve_target(rels_name, target):
+    """Relationship の Target を部品名に解決する (外部は None)。"""
+    if target.startswith("External"):
+        return None
+    if target.startswith("/"):
+        return target[1:]
+    m = _DOCX_RELS_RE.match(rels_name)
+    base = m.group(1) or ""
+    return posixpath.normpath(base + target)
+
+
+def _docx_drop_parts(entries, changed, removed):
+    """除いた部品の関係 (rels) と既定の上書き (Content_Types) を消す。
+
+    部品名 (解除した要素の有無) で対象を決める。変えた rels と
+    [Content_Types].xml だけを changed に入れる。
+    """
+    for rels_name in [n for n in entries if _DOCX_RELS_RE.match(n)]:
+        root, prolog = _docx_parse_part(entries[rels_name])
+        dropped = False
+        for rel in list(root):
+            if rel.get("TargetMode") == "External":
+                continue
+            target = rel.get("Target") or ""
+            if _docx_resolve_target(rels_name, target) in removed:
+                root.remove(rel)
+                dropped = True
+        if dropped:
+            changed[rels_name] = _docx_serialize(
+                root, prolog, entries[rels_name])
+    ct_name = "[Content_Types].xml"
+    if ct_name in entries:
+        root, prolog = _docx_parse_part(entries[ct_name])
+        dropped = False
+        wanted = {"/" + name for name in removed}
+        for override in list(root):
+            if (override.tag == "{%s}Override" % _CT_NS
+                    and override.get("PartName") in wanted):
+                root.remove(override)
+                dropped = True
+        if dropped:
+            changed[ct_name] = _docx_serialize(
+                root, prolog, entries[ct_name])
+
+
+def _docx_rebuild(infos, entries, changed, removed):
+    """zip を決定的に作り直す (順序と圧縮を保ち・日時は固定値)。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for zi in infos:
+            name = zi.filename
+            if name in removed:
+                continue
+            zinfo = zipfile.ZipInfo(name, date_time=_DOCX_ZIP_DATE_TIME)
+            zinfo.compress_type = zi.compress_type
+            zinfo.create_system = 0
+            zinfo.external_attr = 0
+            zf.writestr(zinfo, changed.get(name, entries[name]))
+    return buf.getvalue()
+
+
+def _docx_verify(infos, entries, out_bytes, changed, removed,
+                 expected_views):
+    """出力の zip を読み直して整合を確かめる (docx の完全性)。
+
+    部品の名簿が入力 (除いた部品を除く) と一致すること・変えていない
+    部品の内容がバイト一致すること・書き直した本文部品をもう一度
+    解析した段落ビューが処理時の期待値と一致すること。
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(out_bytes))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return False
+    try:
+        out_names = [zi.filename for zi in zf.infolist()]
+        want_names = [zi.filename for zi in infos
+                      if zi.filename not in removed]
+        if out_names != want_names:
+            return False
+        for zi in zf.infolist():
+            name = zi.filename
+            try:
+                data = zf.read(name)
+            except (zipfile.BadZipFile, NotImplementedError, OSError,
+                    RuntimeError, ValueError):
+                return False
+            if name in changed:
+                if name in expected_views:
+                    try:
+                        root, _ = _docx_parse_part(data)
+                    except DocxFormatError:
+                        return False
+                    views = [_docx_paragraph_view(p)[0]
+                             for p in root.iter(_w("p"))]
+                    if views != expected_views[name]:
+                        return False
+            elif data != entries[name]:
+                return False
+        return True
+    finally:
+        zf.close()
+
+
+def _docx_process_text_part(name, data, part_type, rules, state,
+                            strip_anchors):
+    """1 つの本文部品の処理 (変更履歴の承諾 → anchor の除去 → 照合)。
+
+    戻り値: (新しいバイト列, redactions, 変更履歴の件数, 段落ビューの
+    期待値リスト)。連番と same-value の表は渡された state で共有する。
+    木が 1 つも変わらなかった部品は元のバイト列のまま返す
+    (変えていない部品のバイト一致を広く保つ)。
+    """
+    root, prolog = _docx_parse_part(data)
+    revisions = _docx_accept_revisions(root)
+    anchors_removed = _docx_strip_comment_anchors(root) if strip_anchors \
+        else 0
+    redactions = []
+    expected_views = []
+    for ordinal, p in enumerate(root.iter(_w("p")), 1):
+        view, origins = _docx_paragraph_view(p)
+        confirmed, norm_text, digit_text = _collect_confirmed(
+            view, rules, span_rejected=_docx_span_rejector(origins))
+        if not confirmed:
+            expected_views.append(view)
+            continue
+        offs = char_byte_offsets(view)
+        replacements = []
+        for start, length, rule in confirmed:
+            seg = view[start:start + length]
+            repl = _compute_replacement(seg, rule, state, view, norm_text,
+                                        digit_text, offs, start, length)
+            replacements.append(repl)
+            entry = {
+                "rule_index": rule.index,
+                "matcher": ("literal" if rule.kind == "literal"
+                            else f"builtin:{rule.name}"),
+                "mode": rule.mode,
+                "part": part_type,
+                "paragraph": ordinal,
+                "start": offs[start],
+                "end": offs[start + length],
+                "length": offs[start + length] - offs[start],
+                "content_sha256": hashlib.sha256(
+                    seg.encode("utf-8")).hexdigest(),
+                "replacement_length": len(repl.encode("utf-8")),
+            }
+            if rule.word_unit:
+                entry["word_unit"] = True
+            if (rule.kind == "builtin"
+                    and rule.name in _NORMALIZED_BUILTINS):
+                span_view = (digit_text
+                             if (digit_text is not None
+                                 and rule.name in ("postal-jp", "phone-jp"))
+                             else norm_text)
+                if seg != span_view[start:start + length]:
+                    entry["normalized"] = True
+            elif rule.mode == "alias":
+                if seg != norm_text[start:start + length]:
+                    entry["normalized"] = True
+            if rule.ci:
+                entry["case_insensitive"] = True
+            redactions.append(entry)
+        # 位置降順で書き込む (先の編集が後の編集の位置をずらさない)
+        for (start, length, rule), repl in zip(
+                reversed(confirmed), reversed(replacements)):
+            _docx_write_span(origins, start, length, rule, repl)
+        expected_views.append(_docx_paragraph_view(p)[0])
+    if revisions == 0 and anchors_removed == 0 and not redactions:
+        # 木が変わらないままなら元のバイト列を保つ (XML の再構成で
+        # 表記だけが変わることを避ける)
+        return data, redactions, revisions, expected_views
+    new_bytes = _docx_serialize(root, prolog, data)
+    return new_bytes, redactions, revisions, expected_views
+
+
+def _docx_build(data, rules, state, keep_properties, keep_comments):
+    """docx 1 個のマスキング本体。
+
+    戻り値: (出力バイト列, redactions, 受領書の docx の項, 完全性,
+    出力内パターン残留の測定)。形式の拒否は DocxFormatError —
+    呼び出し側が終了符号に対応付ける。
+    """
+    zf, infos = _docx_gate(data)
+    entries = _docx_read_all(zf, infos)
+    changed = {}
+    removed = set()
+    redactions = []
+    processed_parts = {name: 0 for name in DOCX_PART_TYPES}
+    expected_views = {}
+    view_lines = []
+    removed_comments = 0
+    removed_revisions = 0
+
+    # 処理順は部品の種別の順 (本文 → 脚注 → 文末脚注 → ヘッダー →
+    # フッター → コメント)。ヘッダー・フッターの中は名前の昇順。
+    text_targets = []
+    for name, part_type in (
+            (_DOCX_MAIN, "body"), (_DOCX_FOOTNOTES, "footnotes"),
+            (_DOCX_ENDNOTES, "endnotes")):
+        if name in entries:
+            text_targets.append((name, part_type))
+    for pattern, part_type in ((_DOCX_HEADER_RE, "header"),
+                               (_DOCX_FOOTER_RE, "footer")):
+        for name in sorted(n for n in entries if pattern.match(n)):
+            text_targets.append((name, part_type))
+    if keep_comments and _DOCX_COMMENTS in entries:
+        text_targets.append((_DOCX_COMMENTS, "comments"))
+
+    if not keep_comments and _DOCX_COMMENTS in entries:
+        root, _ = _docx_parse_part(entries[_DOCX_COMMENTS])
+        removed_comments = sum(1 for _ in root.iter(_w("comment")))
+        removed.add(_DOCX_COMMENTS)
+        for sibling in _DOCX_COMMENT_SIBLINGS:
+            if sibling in entries:
+                removed.add(sibling)
+
+    for name, part_type in text_targets:
+        new_bytes, part_redactions, revisions, views = \
+            _docx_process_text_part(
+                name, entries[name], part_type, rules, state,
+                strip_anchors=not keep_comments)
+        changed[name] = new_bytes
+        processed_parts[part_type] += 1
+        redactions.extend(part_redactions)
+        removed_revisions += revisions
+        expected_views[name] = views
+        view_lines.extend(views)
+
+    emptied_properties = 0
+    if not keep_properties:
+        emptied_properties = _docx_empty_properties(entries, changed)
+
+    if removed:
+        _docx_drop_parts(entries, changed, removed)
+
+    out_bytes = _docx_rebuild(infos, entries, changed, removed)
+    integrity_ok = _docx_verify(infos, entries, out_bytes, changed, removed,
+                                expected_views)
+    appearance = measure_pattern_appearance("\n".join(view_lines), rules)
+    docx_item = {
+        "processed_parts": processed_parts,
+        "removed_comments": removed_comments,
+        "removed_revisions": removed_revisions,
+        "emptied_properties": emptied_properties,
+        "unprocessed_parts": (len(entries) - len(changed) - len(removed)),
+        "integrity_definition": DOCX_INTEGRITY_DEFINITION,
+    }
+    return out_bytes, redactions, docx_item, integrity_ok, appearance
+
+
+def build_docx_receipt_item(docx_item):
+    """受領書の docx の項を語彙の定数どおりの形にする (語の表の一致)。"""
+    return {key: docx_item[key] for key in DOCX_RECEIPT_KEYS}
+
+
+def human_docx_receipt(lang, input_byte_len, out_bytes, redactions,
+                       docx_item, integrity_ok, appearance):
+    """docx の Human Receipt (標準出力)。部品の種別と件数のみ。"""
+    parts = docx_item["processed_parts"]
+    if lang == "en":
+        lines = [
+            f"Sieve Redact v{VERSION} — receipt (docx)",
+            f"input: {input_byte_len} bytes -> output: {len(out_bytes)} bytes",
+            f"redactions: {len(redactions)}",
+        ]
+        integ = ("docx integrity: verified" if integrity_ok
+                 else "docx integrity: FAILED")
+        parts_line = " ".join(
+            f"{kind}={parts[kind]}" for kind in DOCX_PART_TYPES)
+        parts_line = (f"processed parts: {parts_line}"
+                      f" unprocessed={docx_item['unprocessed_parts']}")
+        counts = (f"comments removed: {docx_item['removed_comments']}"
+                  f" / revisions accepted: {docx_item['removed_revisions']}"
+                  f" / properties emptied:"
+                  f" {docx_item['emptied_properties']}")
+    else:
+        lines = [
+            f"Sieve Redact v{VERSION} — レシート (docx)",
+            f"入力: {input_byte_len} バイト -> 出力: {len(out_bytes)} バイト",
+            f"redact 件数: {len(redactions)}",
+        ]
+        integ = ("docx 完全性: 検証済み" if integrity_ok
+                 else "docx 完全性: 検証失敗")
+        parts_line = " ".join(
+            f"{kind}={parts[kind]}" for kind in DOCX_PART_TYPES)
+        parts_line = (f"処理部品: {parts_line}"
+                      f" 未処理={docx_item['unprocessed_parts']}")
+        counts = (f"コメント除去: {docx_item['removed_comments']}"
+                  f" / 変更履歴承諾: {docx_item['removed_revisions']}"
+                  f" / プロパティ空: {docx_item['emptied_properties']}")
+    for n, r in enumerate(redactions, 1):
+        extra = ""
+        if r.get("normalized"):
+            extra += " normalized"
+        if r.get("case_insensitive"):
+            extra += " ci"
+        lines.append(
+            f"  #{n} rule={r['rule_index']} matcher={r['matcher']}"
+            f" mode={r['mode']} part={r['part']} para={r['paragraph']}"
+            f" pos={r['start']}..{r['end']} len={r['length']}B"
+            f" -> {r['replacement_length']}B"
+            f" sha256={r['content_sha256'][:12]}...{extra}")
+    lines.append(parts_line)
+    lines.append(counts)
+    lines.append(integ)
+    lines.append(f"出力内パターン残留: {appearance}" if lang != "en"
+                 else f"pattern appearance in output: {appearance}")
+    return "\n".join(lines)
+
+
+def main_docx(args, config_matchers):
+    """docx 入力の処理 (v0.14.0)。戻り値は終了コード。
+
+    読み込み・門番・処理・整合の検証をすべてメモリ上で行い、
+    検証の後で書き込む (--strict は検証失敗で書かずに終了コード 3)。
+    形式の拒否 (zip でない・暗号化・上限超過・壊れた XML) は
+    終了コード 2 — 部品を展開する前の門番で決める。
+    """
+    rules = _build_rules(config_matchers, args.matchers)
+    if _same_target_file(args.input, args.output):
+        print("sieve-redact: error: in-place は禁止です"
+              " (-o には入力と別のファイルを指定)", file=sys.stderr)
+        return 2
+    try:
+        with open(args.input, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        print(f"sieve-redact: error: 入力ファイルを読めません: {exc}",
+              file=sys.stderr)
+        return 1
+    try:
+        state = _RedactState()
+        out_bytes, redactions, docx_item, integrity_ok, appearance = \
+            _docx_build(data, rules, state,
+                        getattr(args, "keep_properties", False),
+                        getattr(args, "keep_comments", False))
+    except DocxFormatError as exc:
+        print(f"sieve-redact: error: docx を読めません: {exc}",
+              file=sys.stderr)
+        return 2
+    if args.strict and not integrity_ok:
+        print("sieve-redact: error: docx の完全性の検証に失敗 —"
+              " --strict により出力を拒否します", file=sys.stderr)
+        return 3
+    try:
+        _atomic_write(args.output, out_bytes)
+    except OSError as exc:
+        print(f"sieve-redact: error: 出力ファイルを書けません: {exc}",
+              file=sys.stderr)
+        return 1
+    machine = build_machine_receipt(len(data), out_bytes, redactions,
+                                    integrity_ok, appearance)
+    machine["docx"] = build_docx_receipt_item(docx_item)
+    if args.receipt:
+        try:
+            _atomic_write(
+                args.receipt,
+                (json.dumps(machine, ensure_ascii=False, indent=2)
+                 + "\n").encode("utf-8"))
+        except OSError as exc:
+            print(f"sieve-redact: error: レシートを書けません: {exc}",
+                  file=sys.stderr)
+            return 1
+    print(human_docx_receipt(args.lang, len(data), out_bytes, redactions,
+                             docx_item, integrity_ok, appearance))
+    return 0
+
+
 # --------------------------------------------------------------- CLI
 
 class _MatcherAction(argparse.Action):
@@ -1910,10 +2919,11 @@ def build_argparser():
         prog="sieve-redact",
         description="Sieve Redact — 決定的なテキスト redaction"
                     " (生文字列一致のみ・正規表現は扱わない)")
-    parser.add_argument("input", help="入力テキストファイルまたはフォルダ"
-                                     " (フォルダのときは下の対象ファイルを"
-                                     "一括処理する。既定は UTF-8・"
-                                     "--from-encoding で文字コードを指定可)")
+    parser.add_argument("input", help="入力テキストファイル・フォルダまたは"
+                                     " .docx ファイル (フォルダのときは下の"
+                                     "対象ファイルを一括処理する。既定は UTF-8・"
+                                     "--from-encoding で文字コードを指定可。"
+                                     ".docx は Word 文書として処理する)")
     parser.add_argument("-o", "--output", required=True,
                         help="出力先 (入力と同一パスは拒否 — in-place 不可"
                              "・出力は常に UTF-8)")
@@ -1961,8 +2971,19 @@ def build_argparser():
                              " UTF-8 の領域で測る。既定は UTF-8 のみ")
     parser.add_argument("--ext", metavar="LIST", default=DEFAULT_EXT_LIST,
                         help="フォルダ入力で処理する拡張子 (カンマ区切り・"
-                             "大小同一・既定 .md,.txt。単一ファイルの"
+                             "大小同一・既定 .md,.txt,.docx。単一ファイルの"
                              "入力では使用しません)")
+    parser.add_argument("--keep-properties", action="store_true",
+                        help="docx 入力で文書プロパティ (作成者・最終"
+                             "更新者・会社・タイトル) を残す (既定は"
+                             "出力から除く。テキスト・画像入力では"
+                             "使用しません)")
+    parser.add_argument("--keep-comments", action="store_true",
+                        help="docx 入力でコメントを残し、残したコメントの"
+                             "中も同じ規則でマスキングする (既定はコメントを"
+                             "除く。変更履歴はこの旗号とは無関係に承諾後の"
+                             "本文になる。テキスト・画像入力では"
+                             "使用しません)")
     parser.add_argument("--strict", action="store_true",
                         help="他バイト完全性の検証に失敗したら出力せず終了コード 3")
     parser.add_argument("--receipt", metavar="FILE",
@@ -2259,6 +3280,12 @@ def main(argv=None):
                   "with --region (image mode is binary)", file=sys.stderr)
             return 2
         sys.exit(main_image(args))
+
+    # Word 文書の入力: docx 処理の経路へ (v0.14.0)。拡張子が .docx
+    # (大小同一) のときだけ Word 文書として扱う (他のファイルは
+    # 従来どおり)。--region との併用は画像モードの拒否に従う。
+    if _docx_is_docx(args.input):
+        sys.exit(main_docx(args, config_matchers))
 
     # --from-encoding: 入力の文字コードの解決 (未知の名前は rc2)。
     # 解決した canonical 名でデコードする (エイリアスも正規化)。

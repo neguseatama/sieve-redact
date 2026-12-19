@@ -1,4 +1,4 @@
-# Sieve Redact v0.13.0
+# Sieve Redact v0.14.0
 
 A command-line tool that removes sensitive information from documents —
 **deterministically**, while preserving **byte-for-byte integrity** of
@@ -61,9 +61,10 @@ Redact removes it with a receipt that proves nothing else changed.
 ### Folder-wide masking
 
 A notes folder is anonymized in one run: point the input at a folder and
-every file whose extension matches `--ext` (default `.md,.txt`) is masked
-with the same rules, in a deterministic relative-path order. The symbol
-counter and the `same-value` table span the whole folder — the same person
+every file whose extension matches `--ext` (default `.md,.txt,.docx`) is
+masked with the same rules, in a deterministic relative-path order. The
+symbol counter and the `same-value` table span the whole folder — the
+same person
 name, the same phone number gets the same symbol in every file, which is
 what a consistent anonymization of a shared folder needs. Hidden folders
 (folder names starting with `.`) and symlinks are left unprocessed, and
@@ -95,6 +96,30 @@ Example folder receipt (stdout):
 `name_matches` counts the relative paths that still carry a rule match
 (the names are never changed, so the count is the observation that they
 remain); matched paths themselves are not written anywhere.
+
+### Word document masking (.docx)
+
+Input files with the `.docx` extension take the Word path (single file
+or, through `--ext`, inside a folder). Text is matched across run
+boundaries — each paragraph's characters are concatenated for matching, so
+a name split over several runs is found — and the replacement takes the
+formatting of the first run of the match. The masked places are the body
+(tables, headings and text boxes included), footnotes, endnotes, headers
+and footers, and — with `--keep-comments` — the comments. By default the
+document properties (creator, last modified by, company, title) leave the
+output (`--keep-properties` keeps them) and comments leave with their
+anchors. Tracked changes are accepted: insertions stay, deletions
+disappear, and the output carries the post-acceptance body. Images and
+embedded objects are not read. The receipt's `docx` item reports the
+`processed_parts` counts per part type, `removed_comments`,
+`removed_revisions`, `emptied_properties`, `unprocessed_parts` and the
+fixed `integrity_definition` sentence — the integrity check re-reads the
+output zip (parts that were not rewritten stay byte-identical; rewritten
+parts re-parse with their non-masked text equal to the input). The output
+zip keeps the input's part order and compression with a fixed timestamp,
+so two runs on the same input are byte-identical. Encrypted, broken and
+oversized packages are refused with exit code 2 before any part is
+decompressed.
 
 ### Eight redaction modes
 
@@ -276,7 +301,8 @@ in ascending order of position.
 
     python -m unittest discover -s tests -v
 
-423 tests (folder-wide masking, eight modes, built-in matchers including
+449 tests (Word document masking, folder-wide masking, eight modes,
+built-in matchers including
 the separated card spellings, word-unit matching, case-insensitive
 matching, the normalization view, input encodings, image masking with
 JPEG input, config files, Lens integration with the schema gate, the
@@ -302,15 +328,17 @@ precedent).
    case-insensitive folding (`~`); no wildcards, classes or quantifiers
 2. **No automatic sensitive-data detection** — the user specifies what is
    sensitive (by design)
-3. **Text and images** — PDF and Office formats are not supported; image
-   masking accepts PNG (8-bit RGB/RGBA) and RGB JPEG input and always
-   writes PNG output
+3. **Text, Word and images** — PDF, `.xlsx`/`.pptx` and the legacy
+   `.doc` are not supported; image masking accepts PNG (8-bit RGB/RGBA)
+   and RGB JPEG input and always writes PNG output
 
 ---
 
 ## 📄 License
 
 MIT. See [LICENSE](LICENSE).
+
+Copyright (c) 2026 Kai IWASAKI
 
 ---
 
