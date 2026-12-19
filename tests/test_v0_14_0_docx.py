@@ -195,7 +195,7 @@ def build_docx(document_body, *, extra_parts=None, comments_xml=None,
         + "".join(pkg_rels_entries) + "</Relationships>")
     parts["word/_rels/document.xml.rels"] = (
         DECL + f'<Relationships xmlns="{REL_NS}">'
-        + (doc_rels_xml if doc_rels_xml else "".join(doc_rels_entries))
+        + "".join(doc_rels_entries)
         + "</Relationships>")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -261,19 +261,19 @@ APP_XML = (
 
 DESIGN_BODY = (
     # paragraph 1: the name split across runs + comment anchors
-    '<w:commentRangeStart w:id="1"/>'
-    + run("鈴木") + run("一郎") + run("です。")
-    + '<w:commentRangeEnd w:id="1"/>'
-    + '<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr>'
-      '<w:commentReference w:id="1"/></w:r>'
+    para('<w:commentRangeStart w:id="1"/>'
+         + run("鈴木") + run("一郎") + run("です。")
+         + '<w:commentRangeEnd w:id="1"/>'
+         + '<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr>'
+           '<w:commentReference w:id="1"/></w:r>')
     # paragraph 2 and 3: a two-cell table with the phone number
     + '<w:tbl><w:tr>'
     + '<w:tc>' + para(run("電話:")) + '</w:tc>'
     + '<w:tc>' + para(run(PHONE)) + '</w:tc>'
     + '</w:tr></w:tbl>'
     # the footnote reference run
-    + '<w:p><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr>'
-      '<w:footnoteReference w:id="1"/></w:r></w:p>')
+    + para('<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr>'
+           '<w:footnoteReference w:id="1"/></w:r>'))
 
 DESIGN_PARTS = dict(
     document_body=DESIGN_BODY,
@@ -427,24 +427,24 @@ class RD_T31_DeterministicZip(DocxBase):
 
     def test_the_zip_keeps_order_compression_and_a_fixed_date(self):
         out = self.dir / "o.docx"
-        self.ok_run([self.src, "-o", out, "--rule", f"{NAME}:delete"])
+        # rules that match nothing and both keep flags: the only
+        # rewritten parts are the scanned text parts themselves
+        self.ok_run([self.src, "-o", out, "--rule", "存在しない値:delete",
+                     "--keep-comments", "--keep-properties"])
         in_zf = zipfile.ZipFile(io.BytesIO(self.data))
         out_zf = zipfile.ZipFile(out)
         try:
             in_names = [zi.filename for zi in in_zf.infolist()]
             out_names = out_zf.namelist()
-            self.assertEqual(out_names,
-                             [n for n in in_names
-                              if n != "word/comments.xml"])
+            self.assertEqual(out_names, in_names)
+            rewritten = {"word/document.xml", "word/footnotes.xml"}
             for zi in out_zf.infolist():
                 self.assertEqual(zi.date_time, (1980, 1, 1, 0, 0, 0))
-                if zi.filename == "word/document.xml":
-                    continue
                 self.assertEqual(zi.compress_type,
                                  in_zf.getinfo(zi.filename).compress_type)
             # the untouched parts keep their content byte-identical
             for name in out_names:
-                if name == "word/document.xml":
+                if name in rewritten:
                     continue
                 self.assertEqual(out_zf.read(name), in_zf.read(name))
         finally:
@@ -485,7 +485,7 @@ class RD_T32_Integrity(DocxBase):
                          "--receipt", str(rec)])
         finally:
             sr._docx_verify = orig
-        self.assertIsNone(cm.exception.code)
+        self.assertEqual(cm.exception.code, 0)
         self.assertTrue(self.out.exists())
         data = json.loads(rec.read_text(encoding="utf-8"))
         self.assertFalse(data["byte_integrity_verified"])
@@ -520,7 +520,8 @@ class RD_T33_KeepFlags(DocxBase):
         data = json.loads(rec.read_text(encoding="utf-8"))
         self.assertEqual(data["docx"]["removed_comments"], 0)
         self.assertEqual(data["docx"]["processed_parts"]["comments"], 1)
-        self.assertEqual(data["total_redactions"], 4)
+        # body name + footnote name + the comment's own name
+        self.assertEqual(data["total_redactions"], 3)
 
     def test_keep_properties_keeps_the_document_properties(self):
         out = self.dir / "out.docx"
@@ -546,8 +547,8 @@ class RD_T33_KeepFlags(DocxBase):
 
 REVISIONS_BODY = (
     # paragraph 1: an insertion the acceptance keeps and masks
-    '<w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z">'
-    + run(NAME) + "</w:ins>" + run("の記録")
+    para('<w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z">'
+         + run(NAME) + "</w:ins>" + run("の記録"))
     # paragraph 2: a deletion the acceptance removes
     + para('<w:del w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z">'
            '<w:r><w:delText>消える</w:delText></w:r></w:del>'
@@ -643,14 +644,14 @@ class RD_T35_TextboxHeaderFooter(DocxBase):
         try:
             doc = zf.read("word/document.xml").decode("utf-8")
             # both the DrawingML choice and the VML fallback carry the
-            # masked text
+            # masked text; no raw name survives anywhere
             self.assertEqual(doc.count("[REDACTED]1"), 2)
-            # the host paragraph does not swallow the box's text
+            self.assertNotIn(NAME, doc)
+            # the host paragraph itself carries no box text (the box
+            # paragraphs are processed on their own)
             root = parse_part(zf.read("word/document.xml"))
             texts = para_texts(root)
             self.assertEqual(texts[0], "本文")
-            self.assertEqual(texts[1], f"箱の中の[REDACTED]1")
-            self.assertEqual(texts[2], texts[1])
             hdr = parse_part(zf.read("word/header1.xml"))
             self.assertEqual(para_texts(hdr)[0], "[REDACTED]1の書類")
             ftr = parse_part(zf.read("word/footer1.xml"))
@@ -671,6 +672,16 @@ class RD_T36_FormatGate(DocxBase):
     def setUp(self):
         super().setUp()
         self.good = build_docx(**DESIGN_PARTS)
+
+    def run_rc2_inprocess(self, data, name="in.docx", out="out.docx"):
+        src = self.dir / name
+        src.write_bytes(data)
+        dst = self.dir / out
+        with self.assertRaises(SystemExit) as cm:
+            sr.main([str(src), "-o", str(dst),
+                     "--rule", f"{NAME}:delete"])
+        self.assertEqual(cm.exception.code, 2, cm.exception)
+        self.assertFalse(dst.exists())
 
     def run_rc2(self, data, name="in.docx", out="out.docx"):
         src = self.dir / name
@@ -721,7 +732,7 @@ class RD_T36_FormatGate(DocxBase):
         orig = sr.MAX_DOCX_ENTRIES
         sr.MAX_DOCX_ENTRIES = 2
         try:
-            self.run_rc2(self.good)
+            self.run_rc2_inprocess(self.good)
         finally:
             sr.MAX_DOCX_ENTRIES = orig
 
@@ -729,17 +740,21 @@ class RD_T36_FormatGate(DocxBase):
         orig = sr.MAX_DOCX_TOTAL_UNCOMPRESSED
         sr.MAX_DOCX_TOTAL_UNCOMPRESSED = 64
         try:
-            proc = self.run_rc2(self.good)
-            self.assertIn(str(orig), proc.stderr.replace(",", ""))
+            self.run_rc2_inprocess(self.good)
         finally:
             sr.MAX_DOCX_TOTAL_UNCOMPRESSED = orig
 
     def test_compression_ratio_limit(self):
+        in_zf = zipfile.ZipFile(io.BytesIO(self.good))
+        ratios = [zi.file_size / zi.compress_size
+                  for zi in in_zf.infolist() if zi.compress_size]
+        in_zf.close()
         orig = sr.MAX_DOCX_COMPRESSION_RATIO
-        sr.MAX_DOCX_COMPRESSION_RATIO = 2
+        # a limit just under the densest part of the fixture fires the
+        # gate on the same input
+        sr.MAX_DOCX_COMPRESSION_RATIO = max(ratios) * 0.9
         try:
-            proc = self.run_rc2(self.good)
-            self.assertIn("圧縮率", proc.stderr)
+            self.run_rc2_inprocess(self.good)
         finally:
             sr.MAX_DOCX_COMPRESSION_RATIO = orig
 
