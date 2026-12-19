@@ -89,11 +89,14 @@ jobs:
           .wheel-smoke/bin/sieve-redact smoke/in.docx -o smoke/out.docx \
             --rule "鈴木一郎:label" --receipt smoke/docx-receipt.json
           python3 - <<'PY'
-          import json, zipfile
+          import json, zipfile, xml.etree.ElementTree as ET
           with zipfile.ZipFile("smoke/out.docx") as zf:
               doc = zf.read("word/document.xml").decode("utf-8")
-          assert "[REDACTED]1です。" in doc, doc
-          assert "鈴木" not in doc, doc
+          root = ET.fromstring(doc)
+          ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+          para_text = "".join(t.text or "" for t in root.findall(".//w:p//w:t", ns))
+          assert para_text == "[REDACTED]1です。", doc
+          assert "[REDACTED]1" in doc and "鈴木" not in doc, doc
           rec = json.load(open("smoke/docx-receipt.json"))
           assert rec["byte_integrity_verified"] is True
           assert "docx" in rec
