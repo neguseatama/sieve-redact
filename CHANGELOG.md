@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.14.0] - 2026-12-20
+
+### Added
+- Word documents (.docx) are masked: the body, tables, headings, text
+  boxes, footnotes, endnotes, headers and footers are matched across
+  run boundaries, and the replacement takes the formatting of the
+  first run of the match.
+- The document properties (creator, last modified by, company, title)
+  are removed from the output by default and comments are removed with
+  their anchors; `--keep-properties` and `--keep-comments` keep them,
+  and kept comments are masked with the same rules.
+- Tracked changes are accepted: insertions stay, deletions disappear,
+  and the output carries the post-acceptance body.
+- The receipt gains a `docx` item (the processed part counts per type,
+  the removed comment and revision counts, the emptied property count,
+  the unprocessed part count), and the output zip keeps the input's
+  part order and compression with a fixed timestamp.
+
+### Changed
+- The folder masking's default `--ext` list now includes `.docx`.
+
 ## [0.13.0] - 2026-12-17
 
 ### Added
