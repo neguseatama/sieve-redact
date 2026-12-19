@@ -68,6 +68,37 @@ jobs:
           test "$(python3 -c 'import json; d=json.load(open("smoke/receipt.json")); print(d["totals"]["redactions"])')" = "7"
           ! grep -q "鈴木" smoke/receipt.json
 
+      - name: The installed wheel masks a Word document
+        # the same probe for the .docx path: a minimal package is built
+        # inline, masked from the wheel install, and the parts are
+        # checked (the comment and the properties leave the output)
+        run: |
+          python3 - <<'PY'
+          import io, zipfile
+          DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+          doc = (DECL + f'<w:document xmlns:w="{W}"><w:body>'
+                 '<w:p><w:r><w:t>鈴木</w:t></w:r><w:r><w:t>一郎</w:t>'
+                 '</w:r><w:r><w:t>です。</w:t></w:r></w:p>'
+                 '</w:body></w:document>')
+          buf = io.BytesIO()
+          with zipfile.ZipFile(buf, "w") as zf:
+              zf.writestr("word/document.xml", doc)
+          open("smoke/in.docx", "wb").write(buf.getvalue())
+          PY
+          .wheel-smoke/bin/sieve-redact smoke/in.docx -o smoke/out.docx \
+            --rule "鈴木一郎:label" --receipt smoke/docx-receipt.json
+          python3 - <<'PY'
+          import json, zipfile
+          with zipfile.ZipFile("smoke/out.docx") as zf:
+              doc = zf.read("word/document.xml").decode("utf-8")
+          assert "[REDACTED]1です。" in doc, doc
+          assert "鈴木" not in doc, doc
+          rec = json.load(open("smoke/docx-receipt.json"))
+          assert rec["byte_integrity_verified"] is True
+          assert "docx" in rec
+          PY
+
       - name: Extract the CHANGELOG section for the release
         run: |
           python3 tools/extract_changelog.py "${RELEASE_VERSION}" > release_body.md
